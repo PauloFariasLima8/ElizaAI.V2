@@ -255,4 +255,22 @@ class ElizaAiService {
         }
         return fullText
     }
+
+    suspend fun transcribeVoiceWav(wavBytes: ByteArray): String {
+        if (wavBytes.size <= 44) return ""
+        val prompt = content("user") {
+            inlineData(wavBytes, "audio/wav")
+            text(
+                "Transcreva exatamente o que foi falado em português do Brasil neste áudio. " +
+                    "Responda apenas com a transcrição limpa, sem aspas, sem prefixos e sem explicações. " +
+                    "Se houver apenas silêncio ou ruído sem fala compreensível, responda exatamente VAZIO."
+            )
+        }
+        val text = runWithFallback(primary = primaryModel, fallback = fallbackModel) { model ->
+            val resp = model.generateContent(prompt)
+            resp.text.orEmpty().trim()
+        }
+        if (text.equals("VAZIO", ignoreCase = true)) return ""
+        return text.trim().trim('"', '“', '”')
+    }
 }

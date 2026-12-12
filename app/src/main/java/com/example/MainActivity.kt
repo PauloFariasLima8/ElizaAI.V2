@@ -32,18 +32,10 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -56,7 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -68,14 +59,25 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.domain.ElizaAction
 import com.example.firebase.configureAppCheck
 import com.example.security.BiometricAuthHelper
+import com.example.service.BackgroundWakeStatus
+import com.example.service.ElizaAccessibilityService
 import com.example.service.ElizaBackgroundService
+import com.example.service.ElizaNotificationHub
+import com.example.ui.AiRequestState
+import com.example.ui.CameraVisionRequest
 import com.example.ui.ElizaUiEvent
 import com.example.ui.ElizaViewModel
+import com.example.ui.components.DockNavItem
+import com.example.ui.components.ExpressiveFloatingDock
+import com.example.ui.components.GlassNavigationRail
+import com.example.ui.components.SpatialMeshBackground
 import com.example.ui.screens.AssistantScreen
+import com.example.ui.screens.CameraVisionDialog
 import com.example.ui.screens.ControlCenterDialog
 import com.example.ui.screens.DevicePermissionAudit
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.OverlayAssistantScreen
+import com.example.ui.screens.VoiceEnrollmentDialog
 import com.example.ui.theme.ElizaAITheme
 import kotlinx.coroutines.launch
 
@@ -131,8 +133,10 @@ private fun ElizaApp(
     var isExpandedMode by rememberSaveable { mutableStateOf(false) }
     var currentTab by rememberSaveable { mutableStateOf(ElizaTab.ASSISTANT) }
     var showControlCenterDialog by rememberSaveable { mutableStateOf(false) }
+    var controlCenterInitialTab by rememberSaveable { mutableStateOf(0) }
     var pendingEnableBackground by rememberSaveable { mutableStateOf(false) }
     var pendingAutoListenAfterMic by rememberSaveable { mutableStateOf(false) }
+    var pendingCameraVisionRequest by remember { mutableStateOf<CameraVisionRequest?>(null) }
     var hasPromptedStartupPermissions by rememberSaveable { mutableStateOf(false) }
     var permissionRefreshTick by remember { mutableStateOf(0) }
     var hasMicPermission by remember {
@@ -167,6 +171,20 @@ private fun ElizaApp(
             if (pendingEnableBackground) {
                 pendingEnableBackground = false
                 viewModel.enableBackgroundListening()
+            }
+        }
+        if (results.containsKey(Manifest.permission.CAMERA)) {
+            val cameraGranted = results[Manifest.permission.CAMERA] == true
+            val pendingCam = pendingCameraVisionRequest
+            pendingCameraVisionRequest = null
+            if (cameraGranted && pendingCam != null) {
+                viewModel.openCameraVision(pendingCam.prompt, pendingCam.useFrontCamera)
+            } else if (!cameraGranted && pendingCam != null) {
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        context.getString(R.string.camera_permission_needed)
+                    )
+                }
             }
         }
 
@@ -206,6 +224,19 @@ private fun ElizaApp(
         } else {
             pendingEnableBackground = false
             viewModel.enableBackgroundListening()
+        }
+    }
+
+    val openCameraVisionWithPermission: (String?, Boolean) -> Unit = { prompt, useFront ->
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            viewModel.openCameraVision(prompt, useFront)
+        } else {
+            pendingCameraVisionRequest = CameraVisionRequest(prompt, useFront)
+            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
         }
     }
 
@@ -257,6 +288,14 @@ private fun ElizaApp(
     val autonomousAgents by viewModel.autonomousAgents.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val healthLogs by viewModel.healthLogs.collectAsStateWithLifecycle()
+    val aiProviders by viewModel.aiProviders.collectAsStateWithLifecycle()
+    val voiceProfiles by viewModel.voiceProfiles.collectAsStateWithLifecycle()
+    val voiceEnrollmentState by viewModel.voiceEnrollmentState.collectAsStateWithLifecycle()
+    val pendingNotificationPrompt by viewModel.pendingNotificationPrompt.collectAsStateWithLifecycle()
+    val cameraVisionRequest by viewModel.cameraVisionRequest.collectAsStateWithLifecycle()
+    val hasNotificationListenerAccess = remember(permissionRefreshTick) {
+        ElizaNotificationHub.isNotificationAccessEnabled(context)
+    }
 
     LaunchedEffect(Unit) {
         if (!hasPromptedStartupPermissions) {
@@ -310,6 +349,7 @@ private fun ElizaApp(
     LaunchedEffect(latestIntent) {
         val incoming = latestIntent ?: return@LaunchedEffect
         val isAssist = incoming.action == Intent.ACTION_ASSIST ||
+            incoming.action == Intent.ACTION_VOICE_COMMAND ||
             incoming.getBooleanExtra(ElizaBackgroundService.EXTRA_AUTO_LISTEN, false)
         val isWakeOverlayOnly = incoming.getBooleanExtra(
             ElizaBackgroundService.EXTRA_WAKE_OVERLAY_ONLY,
@@ -359,6 +399,41 @@ private fun ElizaApp(
             ElizaBackgroundService.OPEN_CONTROL_CENTER -> {
                 isExpandedMode = true
                 showControlCenterDialog = true
+            }
+
+            ElizaBackgroundService.OPEN_NOTIFICATION_ACCESS -> {
+                openNotificationListenerSettings(context) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                }
+            }
+
+            ElizaBackgroundService.OPEN_ACCESSIBILITY -> {
+                openAccessibilitySettings(context) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                }
+            }
+
+            ElizaBackgroundService.OPEN_CAMERA_VISION -> {
+                isExpandedMode = true
+                val prompt = incoming.getStringExtra(ElizaBackgroundService.EXTRA_CAMERA_PROMPT)
+                val useFront = incoming.getBooleanExtra(ElizaBackgroundService.EXTRA_CAMERA_FRONT, false)
+                openCameraVisionWithPermission(prompt, useFront)
+            }
+
+            ElizaBackgroundService.OPEN_VOICE_PROFILES -> {
+                isExpandedMode = true
+                controlCenterInitialTab = 6
+                showControlCenterDialog = true
+            }
+
+            ElizaBackgroundService.OPEN_VOICE_ENROLL_OWNER -> {
+                isExpandedMode = true
+                viewModel.openVoiceEnrollment(isOwner = true)
+            }
+
+            ElizaBackgroundService.OPEN_VOICE_ENROLL_GUEST -> {
+                isExpandedMode = true
+                viewModel.openVoiceEnrollment(isOwner = false)
             }
         }
 
@@ -416,7 +491,30 @@ private fun ElizaApp(
 
                 is ElizaUiEvent.OpenControlCenterDialog -> {
                     isExpandedMode = true
+                    controlCenterInitialTab = 0
                     showControlCenterDialog = true
+                }
+
+                is ElizaUiEvent.OpenVoiceProfilesTab -> {
+                    isExpandedMode = true
+                    controlCenterInitialTab = 6
+                    showControlCenterDialog = true
+                }
+
+                is ElizaUiEvent.RequestCameraVision -> {
+                    openCameraVisionWithPermission(event.prompt, event.useFrontCamera)
+                }
+
+                is ElizaUiEvent.OpenNotificationAccessSettings -> {
+                    openNotificationListenerSettings(context) { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                    }
+                }
+
+                is ElizaUiEvent.OpenAccessibilitySettings -> {
+                    openAccessibilitySettings(context) { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                    }
                 }
 
                 is ElizaUiEvent.PromptBiometricAuth -> {
@@ -483,7 +581,13 @@ private fun ElizaApp(
                     },
                     onRetryAi = viewModel::retryLastFailedQuery,
                     backgroundWakeStatus = backgroundWakeStatus,
-                    backgroundStatusText = backgroundStatusText
+                    backgroundStatusText = backgroundStatusText,
+                    pendingNotificationPrompt = pendingNotificationPrompt,
+                    onReadPendingNotification = viewModel::readLatestPendingNotification,
+                    onAnswerIncomingCall = viewModel::answerIncomingCall,
+                    onDeclineIncomingCall = viewModel::declineIncomingCall,
+                    onDismissPendingNotification = viewModel::dismissPendingNotification,
+                    onOpenCameraVision = { openCameraVisionWithPermission(null, false) }
                 )
 
                 SnackbarHost(
@@ -494,63 +598,56 @@ private fun ElizaApp(
                 )
             }
         } else {
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val useNavigationRail = maxWidth >= 600.dp
+            val neuralActive = isListening ||
+                isSpeaking ||
+                aiState is AiRequestState.Loading ||
+                aiState is AiRequestState.Streaming ||
+                backgroundWakeStatus == BackgroundWakeStatus.AWAITING_COMMAND ||
+                backgroundWakeStatus == BackgroundWakeStatus.EXECUTING ||
+                backgroundWakeStatus == BackgroundWakeStatus.SPEAKING
+            val effectiveVoiceEnergy = when {
+                isListening || backgroundWakeStatus == BackgroundWakeStatus.AWAITING_COMMAND -> rmsLevel
+                isSpeaking || backgroundWakeStatus == BackgroundWakeStatus.SPEAKING -> 0.58f
+                aiState is AiRequestState.Loading || aiState is AiRequestState.Streaming -> 0.42f
+                else -> 0f
+            }
+            SpatialMeshBackground(
+                modifier = Modifier.fillMaxSize(),
+                voiceEnergy = effectiveVoiceEnergy,
+                isNeuralActive = neuralActive
+            ) {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val useNavigationRail = maxWidth >= 600.dp
+                    val assistantLabel = stringResource(R.string.tab_assistant)
+                    val historyLabel = stringResource(R.string.tab_history)
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    contentWindowInsets = WindowInsets.safeDrawing,
-                    containerColor = MaterialTheme.colorScheme.background,
-                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        contentWindowInsets = WindowInsets.safeDrawing,
+                        containerColor = androidx.compose.ui.graphics.Color.Transparent,
+                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
                         if (!useNavigationRail) {
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                contentColor = MaterialTheme.colorScheme.onSurface
-                            ) {
-                                NavigationBarItem(
-                                    selected = currentTab == ElizaTab.ASSISTANT,
-                                    onClick = { currentTab = ElizaTab.ASSISTANT },
-                                    modifier = Modifier.testTag("nav_assistant_tab"),
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (currentTab == ElizaTab.ASSISTANT) {
-                                                Icons.Filled.GraphicEq
-                                            } else {
-                                                Icons.Outlined.GraphicEq
-                                            },
-                                            contentDescription = stringResource(R.string.tab_assistant)
-                                        )
-                                    },
-                                    label = { Text(stringResource(R.string.tab_assistant)) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                            ExpressiveFloatingDock(
+                                items = listOf(
+                                    DockNavItem(
+                                        label = assistantLabel,
+                                        selectedIcon = Icons.Filled.GraphicEq,
+                                        unselectedIcon = Icons.Outlined.GraphicEq,
+                                        selected = currentTab == ElizaTab.ASSISTANT,
+                                        testTag = "nav_assistant_tab",
+                                        onClick = { currentTab = ElizaTab.ASSISTANT }
+                                    ),
+                                    DockNavItem(
+                                        label = historyLabel,
+                                        selectedIcon = Icons.Filled.History,
+                                        unselectedIcon = Icons.Outlined.History,
+                                        selected = currentTab == ElizaTab.HISTORY,
+                                        testTag = "nav_history_tab",
+                                        onClick = { currentTab = ElizaTab.HISTORY }
                                     )
                                 )
-                                NavigationBarItem(
-                                    selected = currentTab == ElizaTab.HISTORY,
-                                    onClick = { currentTab = ElizaTab.HISTORY },
-                                    modifier = Modifier.testTag("nav_history_tab"),
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (currentTab == ElizaTab.HISTORY) {
-                                                Icons.Filled.History
-                                            } else {
-                                                Icons.Outlined.History
-                                            },
-                                            contentDescription = stringResource(R.string.tab_history)
-                                        )
-                                    },
-                                    label = { Text(stringResource(R.string.tab_history)) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
-                                    )
-                                )
-                            }
+                            )
                         }
                     }
                 ) { innerPadding ->
@@ -560,53 +657,26 @@ private fun ElizaApp(
                             .padding(innerPadding)
                     ) {
                         if (useNavigationRail) {
-                            NavigationRail(
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                contentColor = MaterialTheme.colorScheme.onSurface
-                            ) {
-                                NavigationRailItem(
-                                    selected = currentTab == ElizaTab.ASSISTANT,
-                                    onClick = { currentTab = ElizaTab.ASSISTANT },
-                                    modifier = Modifier.testTag("rail_assistant_tab"),
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (currentTab == ElizaTab.ASSISTANT) {
-                                                Icons.Filled.GraphicEq
-                                            } else {
-                                                Icons.Outlined.GraphicEq
-                                            },
-                                            contentDescription = stringResource(R.string.tab_assistant)
-                                        )
-                                    },
-                                    label = { Text(stringResource(R.string.tab_assistant)) },
-                                    colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                            GlassNavigationRail(
+                                items = listOf(
+                                    DockNavItem(
+                                        label = assistantLabel,
+                                        selectedIcon = Icons.Filled.GraphicEq,
+                                        unselectedIcon = Icons.Outlined.GraphicEq,
+                                        selected = currentTab == ElizaTab.ASSISTANT,
+                                        testTag = "rail_assistant_tab",
+                                        onClick = { currentTab = ElizaTab.ASSISTANT }
+                                    ),
+                                    DockNavItem(
+                                        label = historyLabel,
+                                        selectedIcon = Icons.Filled.History,
+                                        unselectedIcon = Icons.Outlined.History,
+                                        selected = currentTab == ElizaTab.HISTORY,
+                                        testTag = "rail_history_tab",
+                                        onClick = { currentTab = ElizaTab.HISTORY }
                                     )
                                 )
-                                NavigationRailItem(
-                                    selected = currentTab == ElizaTab.HISTORY,
-                                    onClick = { currentTab = ElizaTab.HISTORY },
-                                    modifier = Modifier.testTag("rail_history_tab"),
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (currentTab == ElizaTab.HISTORY) {
-                                                Icons.Filled.History
-                                            } else {
-                                                Icons.Outlined.History
-                                            },
-                                            contentDescription = stringResource(R.string.tab_history)
-                                        )
-                                    },
-                                    label = { Text(stringResource(R.string.tab_history)) },
-                                    colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
-                                    )
-                                )
-                            }
+                            )
                         }
 
                         when (currentTab) {
@@ -641,6 +711,7 @@ private fun ElizaApp(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                                     )
                                 },
+                                onOpenCameraVision = { openCameraVisionWithPermission(null, false) },
                                 onPickFolder = { folderPickerLauncher.launch(null) },
                                 onClearAttachment = viewModel::clearAttachedFile,
                                 onSelectFolderFile = { entry ->
@@ -665,7 +736,22 @@ private fun ElizaApp(
                                         scope.launch { snackbarHostState.showSnackbar(msg) }
                                     }
                                 },
-                                onOpenControlCenter = { showControlCenterDialog = true },
+                                onOpenControlCenter = {
+                                    controlCenterInitialTab = 1
+                                    showControlCenterDialog = true
+                                },
+                                activeAiProvidersCount = aiProviders.count { it.enabled },
+                                onOpenOrchestrator = {
+                                    controlCenterInitialTab = 0
+                                    showControlCenterDialog = true
+                                },
+                                voiceProfilesCount = voiceProfiles.size,
+                                ownerVoiceName = voiceProfiles.firstOrNull { it.isOwner }?.profileName,
+                                voiceSpeakerLockActive = preferences.voiceSpeakerLockEnabled,
+                                onOpenVoiceProfiles = {
+                                    controlCenterInitialTab = 6
+                                    showControlCenterDialog = true
+                                },
                                 pendingSensitiveAuth = pendingSensitiveAuth,
                                 onTriggerBiometricAuth = {
                                     val fragActivity = context as? FragmentActivity
@@ -699,6 +785,17 @@ private fun ElizaApp(
                                 },
                                 onRetryAi = viewModel::retryLastFailedQuery,
                                 onDismissError = viewModel::dismissError,
+                                hasNotificationListenerAccess = hasNotificationListenerAccess,
+                                onRequestNotificationListenerAccess = {
+                                    openNotificationListenerSettings(context) { msg ->
+                                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                },
+                                pendingNotificationPrompt = pendingNotificationPrompt,
+                                onReadPendingNotification = viewModel::readLatestPendingNotification,
+                                onAnswerIncomingCall = viewModel::answerIncomingCall,
+                                onDeclineIncomingCall = viewModel::declineIncomingCall,
+                                onDismissPendingNotification = viewModel::dismissPendingNotification,
                                 onCollapseOverlay = { isExpandedMode = false },
                                 modifier = Modifier.weight(1f)
                             )
@@ -721,6 +818,7 @@ private fun ElizaApp(
                     }
                 }
             }
+            }
         }
     }
 
@@ -742,11 +840,22 @@ private fun ElizaApp(
                 context,
                 Manifest.permission.ACCESS_COARSE_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
+            val notificationListenerGranted = ElizaNotificationHub.isNotificationAccessEnabled(context)
+            val callControlGranted = ElizaNotificationHub.hasCallControlPermission(context)
+            val accessibilityEnabled = ElizaAccessibilityService.isEnabled(context)
+            val cameraGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
             DevicePermissionAudit(
                 micGranted = hasMicPermission,
+                cameraGranted = cameraGranted,
                 notificationsGranted = notificationsGranted,
+                notificationListenerGranted = notificationListenerGranted,
                 contactsGranted = contactsGranted,
                 locationGranted = locationGranted,
+                callControlGranted = callControlGranted,
+                accessibilityEnabled = accessibilityEnabled,
                 biometricStatus = BiometricAuthHelper.getCapabilityStatus(context)
             )
         }
@@ -759,6 +868,9 @@ private fun ElizaApp(
             autonomousAgents = autonomousAgents,
             onToggleLocalPrivacy = viewModel::setLocalPrivacyMode,
             onToggleInternetAccess = viewModel::setInternetAccessAllowed,
+            onToggleWeatherSafetyAlerts = viewModel::setWeatherSafetyAlertsEnabled,
+            onToggleReadNotificationsAloud = viewModel::setReadNotificationsAloudEnabled,
+            onTogglePreserveMusicPlayback = viewModel::setPreserveMusicPlayback,
             onToggleSensitiveAuth = viewModel::setSensitiveAuthEnabled,
             onToggleBiometricAuth = viewModel::setBiometricAuthEnabled,
             onToggleVoiceAuth = viewModel::setVoiceAuthEnabled,
@@ -784,9 +896,17 @@ private fun ElizaApp(
             onRequestMicPermission = {
                 permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             },
+            onRequestCameraPermission = {
+                permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+            },
             onRequestNotificationPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                }
+            },
+            onRequestNotificationListenerAccess = {
+                openNotificationListenerSettings(context) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
                 }
             },
             onRequestContactsPermission = {
@@ -794,6 +914,21 @@ private fun ElizaApp(
             },
             onRequestLocationPermission = {
                 permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
+            },
+            onRequestCallPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    permissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ANSWER_PHONE_CALLS,
+                            Manifest.permission.READ_PHONE_STATE
+                        )
+                    )
+                }
+            },
+            onRequestAccessibilityPermission = {
+                openAccessibilitySettings(context) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                }
             },
             onOpenAppSettings = {
                 openAppPermissionsSettings(context) { msg ->
@@ -811,12 +946,71 @@ private fun ElizaApp(
             onDeleteAutonomousAgent = viewModel::deleteAutonomousAgent,
             tasks = tasks,
             healthLogs = healthLogs,
+            aiProviders = aiProviders,
             onAddTask = viewModel::addTask,
             onToggleTask = viewModel::toggleTaskCompleted,
             onDeleteTask = viewModel::deleteTask,
             onLogHealth = { summary, type, value -> viewModel.logHealth(type, summary, value) },
             onDeleteHealthLog = viewModel::deleteHealthLog,
+            onSelectOrchestrationMode = viewModel::setAiOrchestrationMode,
+            onAddAiProvider = viewModel::addAiProvider,
+            onToggleAiProvider = viewModel::toggleAiProvider,
+            onSetDefaultAiProvider = viewModel::setDefaultAiProvider,
+            onTestAiProvider = viewModel::testAiProvider,
+            onDeleteAiProvider = viewModel::deleteAiProvider,
+            voiceProfiles = voiceProfiles,
+            onToggleVoiceSpeakerLock = viewModel::setVoiceSpeakerLockEnabled,
+            onOpenVoiceEnrollment = { isOwner ->
+                showControlCenterDialog = false
+                viewModel.openVoiceEnrollment(isOwner)
+            },
+            onToggleVoiceProfileAllowed = viewModel::setVoiceProfileAllowed,
+            onDeleteVoiceProfile = viewModel::deleteVoiceProfile,
+            onVerifyCurrentSpeaker = {
+                if (hasMicPermission) {
+                    showControlCenterDialog = false
+                    viewModel.verifyCurrentSpeakerOnce()
+                } else {
+                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                }
+            },
+            initialTab = controlCenterInitialTab,
             onDismiss = { showControlCenterDialog = false }
+        )
+    }
+
+    voiceEnrollmentState?.let { enrollState ->
+        VoiceEnrollmentDialog(
+            state = enrollState,
+            onChangeRoleIsOwner = viewModel::setEnrollmentRoleIsOwner,
+            onChangeGuestAllowed = viewModel::setEnrollmentGuestAllowed,
+            onUpdateNameText = viewModel::updateEnrollmentName,
+            onListenNameClick = {
+                if (hasMicPermission) {
+                    viewModel.listenNameForVoiceEnrollment()
+                } else {
+                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                }
+            },
+            onRecordAcousticSampleClick = {
+                if (hasMicPermission) {
+                    viewModel.recordAcousticSampleForEnrollment()
+                } else {
+                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                }
+            },
+            onCancelRecordingClick = viewModel::cancelActiveVoiceRecording,
+            onSaveProfileClick = viewModel::saveVoiceEnrollment,
+            onDismiss = viewModel::dismissVoiceEnrollment
+        )
+    }
+
+    cameraVisionRequest?.let { req ->
+        CameraVisionDialog(
+            initialPrompt = req.prompt,
+            initialUseFrontCamera = req.useFrontCamera,
+            onImageCaptured = viewModel::analyzeCapturedCameraBitmap,
+            onDismiss = viewModel::dismissCameraVision
         )
     }
 }
@@ -904,5 +1098,39 @@ private fun openAppPermissionsSettings(
         context.startActivity(intent)
     } catch (_: Exception) {
         onError("Não foi possível abrir as permissões do aplicativo.")
+    }
+}
+
+private fun openNotificationListenerSettings(
+    context: Context,
+    onError: (String) -> Unit
+) {
+    try {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        try {
+            val fallback = Intent(Settings.ACTION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(fallback)
+        } catch (_: Exception) {
+            onError("Não foi possível abrir as configurações de acesso às notificações.")
+        }
+    }
+}
+
+private fun openAccessibilitySettings(
+    context: Context,
+    onError: (String) -> Unit
+) {
+    if (!ElizaAccessibilityService.openAccessibilitySettings(context)) {
+        try {
+            val fallback = Intent(Settings.ACTION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(fallback)
+        } catch (_: Exception) {
+            onError("Não foi possível abrir as configurações de Acessibilidade.")
+        }
     }
 }

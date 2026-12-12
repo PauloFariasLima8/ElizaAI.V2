@@ -170,22 +170,97 @@ interface HealthLogDao {
 data class VoiceProfileEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val profileName: String,
-    val passphraseHash: String,
-    val salt: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val normalizedName: String = "",
+    val isOwner: Boolean = false,
+    val isAllowed: Boolean = true,
+    val encryptedEmbedding: String = "",
+    val sampleCount: Int = 1,
+    val passphraseHash: String = "",
+    val salt: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val lastVerifiedAt: Long = 0L
 )
 
 @Dao
 interface VoiceProfileDao {
-    @Query("SELECT * FROM voice_profiles ORDER BY profileName ASC")
+    @Query("SELECT * FROM voice_profiles ORDER BY isOwner DESC, profileName ASC")
     fun observeAll(): Flow<List<VoiceProfileEntity>>
 
-    @Query("SELECT * FROM voice_profiles")
+    @Query("SELECT * FROM voice_profiles ORDER BY isOwner DESC, profileName ASC")
     suspend fun getAllOnce(): List<VoiceProfileEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(profile: VoiceProfileEntity): Long
 
+    @Query("UPDATE voice_profiles SET isOwner = 0")
+    suspend fun clearOwners()
+
+    @Query("UPDATE voice_profiles SET isAllowed = :allowed WHERE id = :id")
+    suspend fun updateAllowed(id: Long, allowed: Boolean)
+
+    @Query("UPDATE voice_profiles SET encryptedEmbedding = :encryptedEmbedding, sampleCount = :sampleCount, lastVerifiedAt = :verifiedAt WHERE id = :id")
+    suspend fun updateEmbedding(
+        id: Long,
+        encryptedEmbedding: String,
+        sampleCount: Int,
+        verifiedAt: Long
+    )
+
+    @Query("UPDATE voice_profiles SET lastVerifiedAt = :verifiedAt WHERE id = :id")
+    suspend fun updateLastVerified(id: Long, verifiedAt: Long)
+
     @Query("DELETE FROM voice_profiles WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Entity(tableName = "ai_providers")
+data class AiProviderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val displayName: String,
+    val normalizedName: String,
+    val providerType: String, // OPENAI_COMPAT, ANTHROPIC, GEMINI_KEY
+    val baseUrl: String,
+    val modelId: String,
+    val encryptedApiKey: String,
+    val specialty: String = "geral", // geral, codigo, pesquisa, criativo, rapido
+    val priority: Int = 1,
+    val enabled: Boolean = true,
+    val isDefault: Boolean = false,
+    val lastUsedAt: Long = 0L
+)
+
+@Dao
+interface AiProviderDao {
+    @Query("SELECT * FROM ai_providers ORDER BY isDefault DESC, priority ASC, id ASC")
+    fun observeAll(): Flow<List<AiProviderEntity>>
+
+    @Query("SELECT * FROM ai_providers ORDER BY isDefault DESC, priority ASC, id ASC")
+    suspend fun getAllOnce(): List<AiProviderEntity>
+
+    @Query("SELECT * FROM ai_providers WHERE enabled = 1 ORDER BY isDefault DESC, priority ASC, id ASC")
+    suspend fun getEnabledOnce(): List<AiProviderEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(provider: AiProviderEntity): Long
+
+    @Query("UPDATE ai_providers SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: Long, enabled: Boolean)
+
+    @Query("UPDATE ai_providers SET isDefault = 0")
+    suspend fun clearDefaults()
+
+    @Query("UPDATE ai_providers SET isDefault = 1, enabled = 1 WHERE id = :id")
+    suspend fun markDefault(id: Long)
+
+    @Transaction
+    suspend fun setAsDefault(id: Long) {
+        clearDefaults()
+        markDefault(id)
+    }
+
+    @Query("UPDATE ai_providers SET lastUsedAt = :usedAt WHERE id = :id")
+    suspend fun markUsed(id: Long, usedAt: Long)
+
+    @Query("DELETE FROM ai_providers WHERE id = :id")
     suspend fun deleteById(id: Long)
 }

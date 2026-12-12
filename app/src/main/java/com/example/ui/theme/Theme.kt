@@ -16,25 +16,33 @@ private val ElizaDarkColorScheme = darkColorScheme(
     onSecondary = ElizaTextPrimary,
     secondaryContainer = ElizaVioletContainer,
     onSecondaryContainer = ElizaTextPrimary,
+    tertiary = ElizaMint,
+    onTertiary = ElizaOnCyan,
+    tertiaryContainer = ElizaMintContainer,
+    onTertiaryContainer = ElizaMint,
     background = ElizaObsidian,
     onBackground = ElizaTextPrimary,
     surface = ElizaSurface,
     onSurface = ElizaTextPrimary,
     surfaceVariant = ElizaSurfaceHigh,
     onSurfaceVariant = ElizaTextSecondary,
+    surfaceContainer = ElizaSurfaceHigh,
+    surfaceContainerHigh = ElizaSurfaceElevated,
     outline = ElizaSurfaceBorder,
-    outlineVariant = ElizaSurfaceBorder,
+    outlineVariant = ElizaSurfaceBorder.copy(alpha = 0.65f),
     error = ElizaError,
     onError = ElizaObsidian,
     errorContainer = ElizaErrorContainer,
     onErrorContainer = ElizaError
 )
 
+// Expressive squircle & pill geometry inspired by iOS Liquid Glass + Android M3 Expressive
 private val ElizaShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(32.dp)
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(22.dp),
+    large = RoundedCornerShape(28.dp),
+    extraLarge = RoundedCornerShape(36.dp)
 )
 
 @Composable

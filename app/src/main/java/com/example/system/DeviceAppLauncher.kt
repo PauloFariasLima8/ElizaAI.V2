@@ -1,5 +1,6 @@
 package com.example.system
 
+import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import android.os.Build
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
+import com.example.service.ElizaAccessibilityService
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.text.Normalizer
@@ -18,6 +20,14 @@ sealed interface AppLaunchOutcome {
     data class Launched(val appLabel: String) : AppLaunchOutcome
     data class NotInstalled(val requestedName: String, val fallbackUrl: String) : AppLaunchOutcome
     data class Failed(val message: String) : AppLaunchOutcome
+}
+
+sealed interface AppCloseOutcome {
+    data class ClosedAutomatically(val appLabel: String) : AppCloseOutcome
+    data class OpenedAppInfoFallback(val appLabel: String) : AppCloseOutcome
+    data class ClosedAllRecents(val usedAccessibility: Boolean) : AppCloseOutcome
+    data class NotInstalled(val requestedName: String) : AppCloseOutcome
+    data class Failed(val message: String) : AppCloseOutcome
 }
 
 object DeviceAppLauncher {
@@ -43,7 +53,12 @@ object DeviceAppLauncher {
         "drive" to "com.google.android.apps.docs",
         "google drive" to "com.google.android.apps.docs",
         "arquivos" to "com.google.android.documentsui",
-        "play store" to "com.android.vending"
+        "play store" to "com.android.vending",
+        "nubank" to "com.nu.production",
+        "ifood" to "br.com.brainweb.ifood",
+        "discord" to "com.discord",
+        "prime video" to "com.amazon.avod.thirdpartyclient",
+        "mercado livre" to "com.mercadolibre"
     )
 
     fun launchApp(context: Context, rawAppName: String): AppLaunchOutcome {
@@ -129,6 +144,66 @@ object DeviceAppLauncher {
         )
     }
 
+    fun closeApp(context: Context, rawAppName: String): AppCloseOutcome {
+        val query = normalize(rawAppName)
+        if (query.isBlank()) {
+            return AppCloseOutcome.Failed("Informe qual aplicativo deseja fechar.")
+        }
+
+        val resolved = resolveInstalledPackage(context, query)
+            ?: return AppCloseOutcome.NotInstalled(rawAppName.trim())
+
+        val (pkg, label) = resolved
+        killBackgroundProcessQuietly(context, pkg)
+
+        if (ElizaAccessibilityService.isServiceRunning() &&
+            ElizaAccessibilityService.requestForceStop(pkg, label)
+        ) {
+            return AppCloseOutcome.ClosedAutomatically(label)
+        }
+
+        val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$pkg")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, settingsIntent)) {
+            AppCloseOutcome.OpenedAppInfoFallback(label)
+        } else {
+            AppCloseOutcome.Failed("Não consegui abrir as informações de $label.")
+        }
+    }
+
+    fun closeAllApps(context: Context): AppCloseOutcome {
+        if (ElizaAccessibilityService.isServiceRunning() &&
+            ElizaAccessibilityService.requestCloseAllRecents()
+        ) {
+            return AppCloseOutcome.ClosedAllRecents(usedAccessibility = true)
+        }
+        goToHomeScreen(context)
+        return AppCloseOutcome.ClosedAllRecents(usedAccessibility = false)
+    }
+
+    fun closeCurrentApp(context: Context): AppCloseOutcome {
+        if (ElizaAccessibilityService.isServiceRunning()) {
+            val recent = ElizaAccessibilityService.getRecentForegroundPackage(context)
+            if (recent != null) {
+                val (pkg, label) = recent
+                killBackgroundProcessQuietly(context, pkg)
+                if (ElizaAccessibilityService.requestForceStop(pkg, label)) {
+                    return AppCloseOutcome.ClosedAutomatically(label)
+                }
+            }
+        }
+        goToHomeScreen(context)
+        return AppCloseOutcome.Failed(
+            if (ElizaAccessibilityService.isServiceRunning()) {
+                "Voltei para a tela inicial. Diga o nome do app (ex: \"fechar YouTube\") para encerrar em definitivo."
+            } else {
+                "Voltei para a tela inicial. Para fechar aplicativos automaticamente por voz, ative \"Fechamento Automático de Apps ElizaAI\" na Acessibilidade."
+            }
+        )
+    }
+
     fun openAppInfoForForceStop(context: Context, rawAppName: String): AppLaunchOutcome {
         val query = normalize(rawAppName)
         if (query.isBlank()) {
@@ -161,6 +236,13 @@ object DeviceAppLauncher {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return tryStartActivity(context, homeIntent)
+    }
+
+    private fun killBackgroundProcessQuietly(context: Context, packageName: String) {
+        runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.killBackgroundProcesses(packageName)
+        }
     }
 
     private fun resolveInstalledPackage(context: Context, query: String): Pair<String, String>? {

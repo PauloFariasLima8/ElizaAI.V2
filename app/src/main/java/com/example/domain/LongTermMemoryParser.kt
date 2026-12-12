@@ -25,9 +25,14 @@ object LongTermMemoryParser {
             return null
         }
 
-        Regex("(?i)^(?:meu nome [eé]|pode me chamar de|me chame de)\\s+([\\p{L}\\s'-]{2,40})[.!]?$")
+        Regex(
+            "(?i)^(?:meu nome [eé]|eu me chamo|me chamo|pode me chamar de|me chame de|lembre(?:\\s+que)?\\s+(?:o\\s+)?meu nome\\s*[eé:]?|guarde\\s+(?:o\\s+)?meu nome\\s*[eé:]?)\\s+([\\p{L}][\\p{L}\\s'-]{1,40})[.!]?$"
+        )
             .find(trimmed)?.let { m ->
-                return ExtractedPreference("Perfil", "Nome do usuário", m.groupValues[1].trim())
+                val cleanName = m.groupValues[1].trim().trimEnd('.', '!', ',', ':')
+                if (cleanName.length >= 2) {
+                    return ExtractedPreference("Perfil", "Nome do usuário", cleanName)
+                }
             }
 
         Regex("(?i)^(?:eu moro em|moro em|minha cidade [eé]|estou morando em)\\s+([\\p{L}\\s,'-]{2,45})[.!]?$")

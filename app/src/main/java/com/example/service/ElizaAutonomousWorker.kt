@@ -44,9 +44,25 @@ class ElizaAutonomousWorker(
     override suspend fun doWork(): Result {
         val db = ElizaDatabase.getInstance(applicationContext)
         val agentDao = db.autonomousAgentDao()
-        val prefs = UserPreferencesRepository(applicationContext).preferences.first()
+        val prefsRepo = UserPreferencesRepository(applicationContext)
+        val prefs = prefsRepo.preferences.first()
         val interactionRepo = InteractionRepository(db.interactionDao())
         val memoryRepo = LongTermMemoryRepository(db.longTermMemoryDao())
+
+        val now = System.currentTimeMillis()
+        val canUseInternet = !prefs.localPrivacyMode &&
+            prefs.internetAccessAllowed &&
+            DeviceDiagnostics.isCurrentlyOnline(applicationContext)
+
+        if (prefs.weatherSafetyAlertsEnabled && canUseInternet) {
+            runProactiveWeatherSafetyCheck(
+                prefsRepo = prefsRepo,
+                prefs = prefs,
+                memoryRepo = memoryRepo,
+                interactionRepo = interactionRepo,
+                now = now
+            )
+        }
 
         val targetAgentId = inputData.getLong(KEY_AGENT_ID, -1L)
         val agents = if (targetAgentId > 0L) {
@@ -58,11 +74,6 @@ class ElizaAutonomousWorker(
         if (agents.isEmpty()) {
             return Result.success()
         }
-
-        val now = System.currentTimeMillis()
-        val canUseInternet = !prefs.localPrivacyMode &&
-            prefs.internetAccessAllowed &&
-            DeviceDiagnostics.isCurrentlyOnline(applicationContext)
 
         for (agent in agents) {
             val due = targetAgentId > 0L ||
@@ -89,6 +100,46 @@ class ElizaAutonomousWorker(
         }
 
         return Result.success()
+    }
+
+    private suspend fun runProactiveWeatherSafetyCheck(
+        prefsRepo: UserPreferencesRepository,
+        prefs: com.example.data.preferences.UserPreferences,
+        memoryRepo: LongTermMemoryRepository,
+        interactionRepo: InteractionRepository,
+        now: Long
+    ) {
+        try {
+            val city = memoryRepo.getHomeCityPreference()
+            val userName = memoryRepo.getUserNamePreference()
+            val report = DeviceWeatherService.fetchSafetyAlerts(applicationContext, city) ?: return
+            if (report.alerts.isEmpty()) return
+
+            val digest = report.alerts.joinToString("|") { "${it.type.name}:${it.title}" }
+            val twoHoursMs = TimeUnit.HOURS.toMillis(2)
+            val alreadyNotifiedRecently = digest == prefs.lastWeatherAlertDigest &&
+                (now - prefs.lastWeatherAlertTimestamp) < twoHoursMs
+            if (alreadyNotifiedRecently) return
+
+            prefsRepo.recordWeatherAlertSent(digest, now)
+
+            val greetingPrefix = if (!userName.isNullOrBlank()) "$userName, atenção: " else ""
+            val primaryAlert = report.alerts.first()
+            val alertBody = greetingPrefix + report.alerts.joinToString("\n\n") { "• ${it.title}: ${it.message}" }
+
+            interactionRepo.saveInteraction(
+                InteractionEntity(
+                    userMessage = "⛈️ Monitoramento Preventivo (${report.locationLabel})",
+                    assistantResponse = alertBody,
+                    source = InteractionSource.COMMAND.name,
+                    actionUrl = report.sourceUrl,
+                    actionLabel = "Ver previsão"
+                )
+            )
+            postWeatherSafetyNotification(primaryAlert.title, alertBody)
+        } catch (e: Exception) {
+            Log.w(TAG, "Proactive weather safety check failed", e)
+        }
     }
 
     private suspend fun executeAgent(
@@ -174,12 +225,51 @@ class ElizaAutonomousWorker(
         manager.notify((System.currentTimeMillis() % 10_000).toInt() + 5000, notification)
     }
 
+    private fun postWeatherSafetyNotification(title: String, body: String) {
+        val manager = applicationContext.getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                WEATHER_ALERT_CHANNEL_ID,
+                applicationContext.getString(R.string.weather_alert_channel),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                enableVibration(true)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            205,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(applicationContext, WEATHER_ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_eliza_logo)
+            .setContentTitle("Eliza · $title")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        manager.notify(WEATHER_ALERT_NOTIFICATION_ID, notification)
+    }
+
     companion object {
         const val KEY_AGENT_ID = "agent_id"
         const val TYPE_WEATHER = "WEATHER_BRIEFING"
         const val TYPE_NEWS = "NEWS_BRIEFING"
         const val TYPE_DIAGNOSTICS = "SYSTEM_DIAGNOSTICS"
         const val TYPE_REMINDER = "CUSTOM_REMINDER"
+        private const val WEATHER_ALERT_CHANNEL_ID = "eliza_weather_alerts_channel"
+        private const val WEATHER_ALERT_NOTIFICATION_ID = 4901
+        private const val UNIQUE_WEATHER_MONITOR_NAME = "eliza_weather_safety_monitor"
 
         suspend fun syncSchedule(context: Context, dao: AutonomousAgentDao) {
             val enabled = dao.getEnabledOnce()
@@ -192,6 +282,21 @@ class ElizaAutonomousWorker(
                 .build()
             workManager.enqueueUniquePeriodicWork(
                 UNIQUE_PERIODIC_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                request
+            )
+        }
+
+        fun syncWeatherSafetyMonitor(context: Context, enabled: Boolean) {
+            val workManager = WorkManager.getInstance(context.applicationContext)
+            if (!enabled) {
+                workManager.cancelUniqueWork(UNIQUE_WEATHER_MONITOR_NAME)
+                return
+            }
+            val request = PeriodicWorkRequestBuilder<ElizaAutonomousWorker>(30, TimeUnit.MINUTES)
+                .build()
+            workManager.enqueueUniquePeriodicWork(
+                UNIQUE_WEATHER_MONITOR_NAME,
                 ExistingPeriodicWorkPolicy.KEEP,
                 request
             )

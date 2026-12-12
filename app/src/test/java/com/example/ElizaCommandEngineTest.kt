@@ -5,6 +5,7 @@ import com.example.domain.ElizaCommandEngine
 import com.example.domain.OfflineMathEvaluator
 import com.example.system.VolumeAction
 import com.example.system.VolumeStream
+import com.example.voice.MediaControlAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -160,10 +161,84 @@ class ElizaCommandEngineTest {
         val closeWhatsapp = ElizaCommandEngine.tryHandleCommand("fechar WhatsApp", aiEnabled = true, isOnline = false)
         assertEquals(ElizaAction.CloseApp("WhatsApp"), closeWhatsapp?.action)
 
+        val closeSpotify = ElizaCommandEngine.tryHandleCommand("encerrar Spotify", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.CloseApp("Spotify"), closeSpotify?.action)
+
         val closeSelf = ElizaCommandEngine.tryHandleCommand("fechar Eliza", aiEnabled = true, isOnline = false)
         assertEquals(ElizaAction.MinimizeSelf, closeSelf?.action)
 
         val closeAll = ElizaCommandEngine.tryHandleCommand("fechar apps", aiEnabled = true, isOnline = false)
-        assertEquals(ElizaAction.GoHome, closeAll?.action)
+        assertEquals(ElizaAction.CloseAllApps, closeAll?.action)
+
+        val closeAllExplicit = ElizaCommandEngine.tryHandleCommand("fechar todos os apps", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.CloseAllApps, closeAllExplicit?.action)
+
+        val closeCurrent = ElizaCommandEngine.tryHandleCommand("fechar app atual", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.CloseCurrentApp, closeCurrent?.action)
+
+        val enableAccessibility = ElizaCommandEngine.tryHandleCommand("ativar fechamento de apps", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.OpenAccessibilitySettings, enableAccessibility?.action)
+    }
+
+    @Test
+    fun `media control commands map to ControlMedia instead of CloseApp`() {
+        val stopMusic = ElizaCommandEngine.tryHandleCommand("parar música", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.ControlMedia(MediaControlAction.PAUSE), stopMusic?.action)
+
+        val resumeMusic = ElizaCommandEngine.tryHandleCommand("continuar música", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.ControlMedia(MediaControlAction.PLAY), resumeMusic?.action)
+
+        val nextMusic = ElizaCommandEngine.tryHandleCommand("próxima música", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.ControlMedia(MediaControlAction.NEXT), nextMusic?.action)
+    }
+
+    @Test
+    fun `object vision camera commands map to OpenObjectVisionCamera without breaking LaunchApp`() {
+        val identify = ElizaCommandEngine.tryHandleCommand("identificar objeto", aiEnabled = true, isOnline = true)
+        assertEquals(ElizaAction.OpenObjectVisionCamera(prompt = null, useFrontCamera = false), identify?.action)
+
+        val whatIsThis = ElizaCommandEngine.tryHandleCommand("o que é isso na minha frente", aiEnabled = true, isOnline = true)
+        val whatAction = whatIsThis?.action as? ElizaAction.OpenObjectVisionCamera
+        assertNotNull(whatAction)
+        assertEquals(false, whatAction?.useFrontCamera)
+
+        val frontVision = ElizaCommandEngine.tryHandleCommand(
+            "abrir câmera frontal para analisar objeto",
+            aiEnabled = true,
+            isOnline = true
+        )
+        val frontAction = frontVision?.action as? ElizaAction.OpenObjectVisionCamera
+        assertNotNull(frontAction)
+        assertEquals(true, frontAction?.useFrontCamera)
+
+        val launchSystemCam = ElizaCommandEngine.tryHandleCommand("abrir Câmera", aiEnabled = true, isOnline = false)
+        assertEquals(ElizaAction.LaunchApp("Câmera"), launchSystemCam?.action)
+    }
+
+    @Test
+    fun `voice profile recognition and permission commands map to expected actions`() {
+        val enrollOwner = ElizaCommandEngine.tryHandleCommand("cadastrar minha voz", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.EnrollVoiceProfile(isOwner = true), enrollOwner?.action)
+
+        val enrollGuest = ElizaCommandEngine.tryHandleCommand("cadastrar voz de outra pessoa", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.EnrollVoiceProfile(isOwner = false), enrollGuest?.action)
+
+        val allowGuest = ElizaCommandEngine.tryHandleCommand("permitir voz da Rita", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.SetVoiceProfilePermission("Rita", allow = true), allowGuest?.action)
+
+        val blockGuest = ElizaCommandEngine.tryHandleCommand("bloquear voz do Marcos", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.SetVoiceProfilePermission("Marcos", allow = false), blockGuest?.action)
+
+        val lockOn = ElizaCommandEngine.tryHandleCommand("só aceitar minha voz", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.ToggleVoiceSpeakerLock(enable = true), lockOn?.action)
+
+        val lockOff = ElizaCommandEngine.tryHandleCommand("aceitar qualquer voz", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.ToggleVoiceSpeakerLock(enable = false), lockOff?.action)
+
+        val who = ElizaCommandEngine.tryHandleCommand("quem está falando", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.IdentifyCurrentSpeaker, who?.action)
+
+        val manage = ElizaCommandEngine.tryHandleCommand("gerenciar vozes", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.OpenVoiceProfiles, manage?.action)
     }
 }

@@ -16,9 +16,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AutonomousAgentEntity::class,
         TaskEntity::class,
         HealthLogEntity::class,
-        VoiceProfileEntity::class
+        VoiceProfileEntity::class,
+        AiProviderEntity::class
     ],
-    version = 4,
+    version = 6,
     exportSchema = false
 )
 abstract class ElizaDatabase : RoomDatabase() {
@@ -30,6 +31,7 @@ abstract class ElizaDatabase : RoomDatabase() {
     abstract fun taskDao(): TaskDao
     abstract fun healthLogDao(): HealthLogDao
     abstract fun voiceProfileDao(): VoiceProfileDao
+    abstract fun aiProviderDao(): AiProviderDao
 
     companion object {
         @Volatile
@@ -138,6 +140,40 @@ abstract class ElizaDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_providers` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `normalizedName` TEXT NOT NULL,
+                        `providerType` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `encryptedApiKey` TEXT NOT NULL,
+                        `specialty` TEXT NOT NULL,
+                        `priority` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `lastUsedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `voice_profiles` ADD COLUMN `normalizedName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `voice_profiles` ADD COLUMN `isOwner` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `voice_profiles` ADD COLUMN `isAllowed` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `voice_profiles` ADD COLUMN `encryptedEmbedding` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `voice_profiles` ADD COLUMN `sampleCount` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `voice_profiles` ADD COLUMN `lastVerifiedAt` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): ElizaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -145,7 +181,13 @@ abstract class ElizaDatabase : RoomDatabase() {
                     ElizaDatabase::class.java,
                     "eliza_local_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

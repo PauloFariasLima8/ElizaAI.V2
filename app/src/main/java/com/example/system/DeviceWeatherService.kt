@@ -20,16 +20,60 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val TAG = "DeviceWeatherService"
 private const val HTTP_TIMEOUT_MS = 9_000
+
+enum class WeatherAlertType {
+    RAIN_COMING,
+    STRONG_SUN_UV,
+    EXTREME_HEAT,
+    STORM_FLOOD,
+    HIGH_WIND,
+    NATURAL_DISASTER
+}
+
+enum class WeatherAlertSeverity {
+    ADVISORY,
+    WARNING,
+    CRITICAL
+}
+
+data class WeatherAlertItem(
+    val type: WeatherAlertType,
+    val severity: WeatherAlertSeverity,
+    val title: String,
+    val message: String
+)
+
+data class HourlyForecastPoint(
+    val timeIso: String,
+    val precipitationProbability: Int,
+    val precipitationMm: Double,
+    val uvIndex: Double,
+    val weatherCode: Int,
+    val windGustsKmh: Double,
+    val apparentTempC: Double
+)
+
+data class WeatherSafetyReport(
+    val locationLabel: String,
+    val alerts: List<WeatherAlertItem>,
+    val summaryText: String,
+    val sourceUrl: String
+)
 
 sealed interface WeatherOutcome {
     data class Success(
         val summaryText: String,
         val locationLabel: String,
-        val sourceUrl: String
+        val sourceUrl: String,
+        val alerts: List<WeatherAlertItem> = emptyList()
     ) : WeatherOutcome
 
     data class Failure(val message: String) : WeatherOutcome
@@ -57,6 +101,30 @@ object DeviceWeatherService {
         return coarse || fine
     }
 
+    suspend fun fetchSafetyAlerts(
+        context: Context,
+        requestedCity: String? = null
+    ): WeatherSafetyReport? = withContext(Dispatchers.IO) {
+        try {
+            when (val outcome = fetchWeather(context, requestedCity, includeForecast = false)) {
+                is WeatherOutcome.Success -> WeatherSafetyReport(
+                    locationLabel = outcome.locationLabel,
+                    alerts = outcome.alerts,
+                    summaryText = if (outcome.alerts.isEmpty()) {
+                        "Nenhum alerta de chuva forte, sol extremo ou desastre natural previsto nas próximas horas para ${outcome.locationLabel}."
+                    } else {
+                        outcome.alerts.joinToString("\n\n") { "${it.title}: ${it.message}" }
+                    },
+                    sourceUrl = outcome.sourceUrl
+                )
+                is WeatherOutcome.Failure -> null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchSafetyAlerts failed", e)
+            null
+        }
+    }
+
     suspend fun fetchWeather(
         context: Context,
         requestedCity: String?,
@@ -80,7 +148,8 @@ object DeviceWeatherService {
                 append("?latitude=${coords.latitude}")
                 append("&longitude=${coords.longitude}")
                 append("&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m")
-                append("&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max")
+                append("&hourly=precipitation_probability,precipitation,uv_index,weather_code,wind_gusts_10m,apparent_temperature")
+                append("&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,wind_gusts_10m_max")
                 append("&timezone=auto")
                 append("&forecast_days=3")
             }
@@ -96,8 +165,10 @@ object DeviceWeatherService {
                     "Os dados do clima vieram incompletos no momento."
                 )
 
+            val currentTimeIso = current.optString("time")
             val temp = current.optDouble("temperature_2m", Double.NaN)
             val feelsLike = current.optDouble("apparent_temperature", Double.NaN)
+            val currentPrecip = current.optDouble("precipitation", 0.0)
             val humidity = current.optInt("relative_humidity_2m", -1)
             val wind = current.optDouble("wind_speed_10m", Double.NaN)
             val weatherCode = current.optInt("weather_code", -1)
@@ -108,6 +179,20 @@ object DeviceWeatherService {
             val minTemps = daily?.optJSONArray("temperature_2m_min")
             val rainProbs = daily?.optJSONArray("precipitation_probability_max")
             val dailyCodes = daily?.optJSONArray("weather_code")
+            val todayUvMax = daily?.optJSONArray("uv_index_max")?.optDouble(0, Double.NaN) ?: Double.NaN
+
+            val upcomingHours = parseUpcomingHourlyPoints(root.optJSONObject("hourly"), currentTimeIso, limitHours = 6)
+            val seismicAlert = checkNearbyEarthquakes(coords.latitude, coords.longitude)
+            val alerts = evaluateProactiveSafetyAlerts(
+                locationLabel = coords.displayLabel,
+                currentTempC = temp,
+                currentFeelsLikeC = feelsLike,
+                currentPrecipMm = currentPrecip,
+                currentWeatherCode = weatherCode,
+                todayUvMax = todayUvMax,
+                upcomingHours = upcomingHours,
+                extraDisasterAlert = seismicAlert
+            )
 
             val summary = buildString {
                 append("Em ${coords.displayLabel}, ")
@@ -124,10 +209,11 @@ object DeviceWeatherService {
                 val details = buildList {
                     if (humidity >= 0) add("umidade de $humidity%")
                     if (!wind.isNaN()) add("vento a ${wind.roundToInt()} km/h")
+                    if (!todayUvMax.isNaN()) add("índice UV máximo de ${todayUvMax.roundToInt()}")
                 }
                 if (details.isNotEmpty()) {
                     append(" ")
-                    append(details.joinToString(" e ").replaceFirstChar { it.uppercase(ptBrLocale) })
+                    append(details.joinToString(", ").replaceFirstChar { it.uppercase(ptBrLocale) })
                     append(".")
                 }
 
@@ -157,19 +243,224 @@ object DeviceWeatherService {
                         append(".")
                     }
                 }
+
+                if (alerts.isNotEmpty()) {
+                    append("\n\nAlertas preventivos:")
+                    alerts.forEach { alert ->
+                        append("\n• ${alert.title}: ${alert.message}")
+                    }
+                }
             }
 
             val encodedCity = URLEncoder.encode("clima ${coords.displayLabel}", StandardCharsets.UTF_8.name())
             WeatherOutcome.Success(
                 summaryText = summary.trim(),
                 locationLabel = coords.displayLabel,
-                sourceUrl = "https://www.google.com/search?q=$encodedCity"
+                sourceUrl = "https://www.google.com/search?q=$encodedCity",
+                alerts = alerts
             )
         } catch (e: Exception) {
             Log.e(TAG, "Weather lookup failed", e)
             WeatherOutcome.Failure(
                 "Não foi possível consultar o clima agora: ${e.localizedMessage ?: "verifique sua internet"}."
             )
+        }
+    }
+
+    internal fun evaluateProactiveSafetyAlerts(
+        locationLabel: String,
+        currentTempC: Double,
+        currentFeelsLikeC: Double,
+        currentPrecipMm: Double,
+        currentWeatherCode: Int,
+        todayUvMax: Double,
+        upcomingHours: List<HourlyForecastPoint>,
+        extraDisasterAlert: WeatherAlertItem? = null
+    ): List<WeatherAlertItem> {
+        val alerts = mutableListOf<WeatherAlertItem>()
+
+        if (extraDisasterAlert != null) {
+            alerts += extraDisasterAlert
+        }
+
+        // 1. Severe storms / thunderstorms / hail / heavy flood rain (current or next 6h)
+        val stormCodes = setOf(65, 67, 82, 95, 96, 99)
+        val stormHour = upcomingHours.firstOrNull { it.weatherCode in stormCodes || it.precipitationMm >= 8.0 }
+        if (currentWeatherCode in stormCodes || stormHour != null) {
+            val whenLabel = stormHour?.let { "por volta das ${formatHourLabel(it.timeIso)}" } ?: "neste momento"
+            val condDesc = describeWmoCode(stormHour?.weatherCode ?: currentWeatherCode)
+            alerts += WeatherAlertItem(
+                type = WeatherAlertType.STORM_FLOOD,
+                severity = WeatherAlertSeverity.CRITICAL,
+                title = "Alerta de tempestade severa",
+                message = "Previsão de $condDesc em $locationLabel $whenLabel. Evite áreas abertas, locais com risco de alagamento e desconecte aparelhos se houver raios."
+            )
+        } else {
+            // 2. Advance rain warning before it starts pouring
+            val rainHour = upcomingHours.firstOrNull {
+                it.precipitationProbability >= 55 || it.precipitationMm >= 0.4 || it.weatherCode in setOf(51, 53, 55, 61, 63, 80, 81)
+            }
+            if (currentPrecipMm < 0.2 && rainHour != null) {
+                val hourLabel = formatHourLabel(rainHour.timeIso)
+                val probText = if (rainHour.precipitationProbability > 0) " (${rainHour.precipitationProbability}% de chance)" else ""
+                alerts += WeatherAlertItem(
+                    type = WeatherAlertType.RAIN_COMING,
+                    severity = WeatherAlertSeverity.WARNING,
+                    title = "Aviso antecipado de chuva",
+                    message = "Vai chover em $locationLabel por volta das $hourLabel$probText. Leve guarda-chuva e planeje seu trajeto."
+                )
+            }
+        }
+
+        // 3. Strong sun / UV radiation warning
+        val peakUvNextHours = upcomingHours.take(4).maxOfOrNull { it.uvIndex } ?: 0.0
+        val effectiveUv = maxOf(peakUvNextHours, if (todayUvMax.isNaN()) 0.0 else todayUvMax)
+        if (effectiveUv >= 6.0) {
+            val levelLabel = when {
+                effectiveUv >= 11.0 -> "extremo"
+                effectiveUv >= 8.0 -> "muito alto"
+                else -> "alto"
+            }
+            alerts += WeatherAlertItem(
+                type = WeatherAlertType.STRONG_SUN_UV,
+                severity = if (effectiveUv >= 8.0) WeatherAlertSeverity.WARNING else WeatherAlertSeverity.ADVISORY,
+                title = "Sol forte (Índice UV $levelLabel)",
+                message = "O sol está ou ficará muito forte em $locationLabel (índice UV ${effectiveUv.roundToInt()}). Cuide-se: use protetor solar, óculos escuros, hidrate-se e evite exposição prolongada entre 10h e 16h."
+            )
+        }
+
+        // 4. Extreme heat or freezing cold
+        val maxFeels = maxOf(
+            if (currentFeelsLikeC.isNaN()) -99.0 else currentFeelsLikeC,
+            upcomingHours.take(4).maxOfOrNull { it.apparentTempC } ?: -99.0
+        )
+        val effectiveHeat = maxOf(if (currentTempC.isNaN()) -99.0 else currentTempC, maxFeels)
+        if (effectiveHeat >= 35.0) {
+            alerts += WeatherAlertItem(
+                type = WeatherAlertType.EXTREME_HEAT,
+                severity = WeatherAlertSeverity.WARNING,
+                title = "Calor intenso",
+                message = "Sensação térmica próxima de ${effectiveHeat.roundToInt()}°C em $locationLabel. Beba bastante água e evite esforço físico sob o sol."
+            )
+        } else if (!currentTempC.isNaN() && currentTempC <= 5.0) {
+            alerts += WeatherAlertItem(
+                type = WeatherAlertType.NATURAL_DISASTER,
+                severity = WeatherAlertSeverity.WARNING,
+                title = "Frio intenso / risco de geada",
+                message = "Temperatura baixa (${currentTempC.roundToInt()}°C) em $locationLabel. Agasalhe-se bem e proteja-se."
+            )
+        }
+
+        // 5. Dangerous wind gusts
+        val peakGust = upcomingHours.take(6).maxOfOrNull { it.windGustsKmh } ?: 0.0
+        if (peakGust >= 55.0) {
+            alerts += WeatherAlertItem(
+                type = WeatherAlertType.HIGH_WIND,
+                severity = if (peakGust >= 75.0) WeatherAlertSeverity.CRITICAL else WeatherAlertSeverity.WARNING,
+                title = "Rajadas de vento fortes",
+                message = "Rajadas previstas de até ${peakGust.roundToInt()} km/h em $locationLabel. Mantenha distância de árvores e redes elétricas."
+            )
+        }
+
+        return alerts
+    }
+
+    private fun parseUpcomingHourlyPoints(
+        hourly: JSONObject?,
+        currentTimeIso: String,
+        limitHours: Int
+    ): List<HourlyForecastPoint> {
+        if (hourly == null) return emptyList()
+        val times = hourly.optJSONArray("time") ?: return emptyList()
+        val probs = hourly.optJSONArray("precipitation_probability")
+        val precips = hourly.optJSONArray("precipitation")
+        val uvs = hourly.optJSONArray("uv_index")
+        val codes = hourly.optJSONArray("weather_code")
+        val gusts = hourly.optJSONArray("wind_gusts_10m")
+        val feels = hourly.optJSONArray("apparent_temperature")
+
+        val currentHourPrefix = currentTimeIso.take(13) // YYYY-MM-DDTHH
+        var startIndex = 0
+        if (currentHourPrefix.length == 13) {
+            for (i in 0 until times.length()) {
+                if (times.optString(i).startsWith(currentHourPrefix)) {
+                    startIndex = i + 1
+                    break
+                }
+            }
+        }
+        val endIndex = (startIndex + limitHours).coerceAtMost(times.length())
+        val result = mutableListOf<HourlyForecastPoint>()
+        for (i in startIndex until endIndex) {
+            result += HourlyForecastPoint(
+                timeIso = times.optString(i),
+                precipitationProbability = probs?.optInt(i, 0) ?: 0,
+                precipitationMm = precips?.optDouble(i, 0.0) ?: 0.0,
+                uvIndex = uvs?.optDouble(i, 0.0) ?: 0.0,
+                weatherCode = codes?.optInt(i, -1) ?: -1,
+                windGustsKmh = gusts?.optDouble(i, 0.0) ?: 0.0,
+                apparentTempC = feels?.optDouble(i, Double.NaN) ?: Double.NaN
+            )
+        }
+        return result
+    }
+
+    private fun checkNearbyEarthquakes(lat: Double, lon: Double): WeatherAlertItem? {
+        return try {
+            val body = httpGet("https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson")
+                ?: return null
+            val features = JSONObject(body).optJSONArray("features") ?: return null
+            var closestDistKm = Double.MAX_VALUE
+            var closestMag = 0.0
+            var closestPlace = ""
+            for (i in 0 until features.length()) {
+                val feat = features.optJSONObject(i) ?: continue
+                val props = feat.optJSONObject("properties") ?: continue
+                val geom = feat.optJSONObject("geometry") ?: continue
+                val coords = geom.optJSONArray("coordinates") ?: continue
+                if (coords.length() < 2) continue
+                val eqLon = coords.optDouble(0, Double.NaN)
+                val eqLat = coords.optDouble(1, Double.NaN)
+                if (eqLat.isNaN() || eqLon.isNaN()) continue
+                val distKm = haversineKm(lat, lon, eqLat, eqLon)
+                if (distKm <= 500.0 && distKm < closestDistKm) {
+                    closestDistKm = distKm
+                    closestMag = props.optDouble("mag", 0.0)
+                    closestPlace = props.optString("place").ifBlank { "sua região" }
+                }
+            }
+            if (closestDistKm <= 500.0 && closestMag >= 4.5) {
+                WeatherAlertItem(
+                    type = WeatherAlertType.NATURAL_DISASTER,
+                    severity = WeatherAlertSeverity.CRITICAL,
+                    title = "Alerta sísmico próximo (USGS)",
+                    message = "Terremoto de magnitude ${String.format(Locale.US, "%.1f", closestMag)} registrado a cerca de ${closestDistKm.roundToInt()} km ($closestPlace). Siga orientações da Defesa Civil."
+                )
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6371.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) * sin(dLon / 2)
+        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+        return r * c
+    }
+
+    private fun formatHourLabel(isoTime: String): String {
+        val tIdx = isoTime.indexOf('T')
+        return if (tIdx >= 0 && isoTime.length >= tIdx + 6) {
+            isoTime.substring(tIdx + 1, tIdx + 6).replace(':', 'h')
+        } else {
+            isoTime
         }
     }
 

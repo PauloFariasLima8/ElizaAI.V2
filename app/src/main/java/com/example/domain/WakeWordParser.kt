@@ -19,7 +19,7 @@ object WakeWordParser {
     )
 
     private val greetedLizaRegex = Regex(
-        pattern = "^(?:ei|oi|ola|ok|hey|fala|alo|e\\s+ai)[,\\s]+liza\\b[\\s,.:;!?-]*(.*)$",
+        pattern = "^(?:(?:ei|oi|ola|ok|hey|fala|alo|e\\s+ai)[,\\s]+)?(?:liza|lisa)\\b[\\s,.:;!?-]*(.*)$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 

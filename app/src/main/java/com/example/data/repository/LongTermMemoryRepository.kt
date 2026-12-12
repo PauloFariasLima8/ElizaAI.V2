@@ -61,6 +61,16 @@ class LongTermMemoryRepository(private val dao: LongTermMemoryDao) {
         )
     }
 
+    val userName: Flow<String?> = memories.map { list ->
+        val nameKeys = setOf("nome do usuario", "meu nome", "nome", "apelido")
+        list.firstOrNull { normalizeKey(it.memoryKey) in nameKeys }?.value?.ifBlank { null }
+    }
+
+    suspend fun getUserNamePreference(): String? {
+        val nameKeys = setOf("nome do usuario", "meu nome", "nome", "apelido")
+        return getAllDecrypted().firstOrNull { normalizeKey(it.memoryKey) in nameKeys }?.value?.ifBlank { null }
+    }
+
     suspend fun getHomeCityPreference(): String? {
         val cityKeys = setOf("cidade", "minha cidade", "moro em", "cidade natal")
         return getAllDecrypted().firstOrNull { normalizeKey(it.memoryKey) in cityKeys }?.value?.ifBlank { null }

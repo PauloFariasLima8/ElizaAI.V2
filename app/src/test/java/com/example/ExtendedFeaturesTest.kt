@@ -5,12 +5,24 @@ import com.example.domain.ElizaCommandEngine
 import com.example.domain.LongTermMemoryParser
 import com.example.domain.isSensitiveAction
 import com.example.security.ElizaCryptoManager
+import com.example.service.CapturedNotificationItem
+import com.example.service.ElizaNotificationHub
+import com.example.system.DeviceWeatherService
+import com.example.system.HourlyForecastPoint
+import com.example.system.WeatherAlertItem
+import com.example.system.WeatherAlertSeverity
+import com.example.system.WeatherAlertType
+import com.example.voice.EnrolledVoiceCandidate
+import com.example.voice.SpeakerMatchResult
+import com.example.voice.SpeakerRecognitionEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.sin
 
 class ExtendedFeaturesTest {
 
@@ -21,6 +33,14 @@ class ExtendedFeaturesTest {
         assertEquals("Perfil", namePref?.category)
         assertEquals("Nome do usuário", namePref?.key)
         assertEquals("Lucas", namePref?.value)
+
+        val altNamePref = LongTermMemoryParser.extractPreferenceOrProfile("Eu me chamo Mariana")
+        assertNotNull(altNamePref)
+        assertEquals("Mariana", altNamePref?.value)
+
+        val rememberNamePref = LongTermMemoryParser.extractPreferenceOrProfile("Lembre que meu nome é Rafael")
+        assertNotNull(rememberNamePref)
+        assertEquals("Rafael", rememberNamePref?.value)
 
         val cityPref = LongTermMemoryParser.extractPreferenceOrProfile("Eu moro em Curitiba")
         assertNotNull(cityPref)
@@ -35,6 +55,90 @@ class ExtendedFeaturesTest {
         // Teaching commands or questions must not pollute passive long-term memory
         assertNull(LongTermMemoryParser.extractPreferenceOrProfile("Quando eu disser modo estudo, abrir Spotify"))
         assertNull(LongTermMemoryParser.extractPreferenceOrProfile("Moro em São Paulo?"))
+        assertNull(LongTermMemoryParser.extractPreferenceOrProfile("Qual é o meu nome?"))
+    }
+
+    @Test
+    fun remembersAndRecallsUserNameInGreetingsAndCommands() {
+        val greetingWithName = ElizaCommandEngine.tryHandleCommand(
+            rawMessage = "oi",
+            aiEnabled = true,
+            isOnline = true,
+            userName = "Lucas"
+        )
+        assertTrue(greetingWithName?.responseText?.contains("Lucas") == true)
+
+        val recallWithName = ElizaCommandEngine.tryHandleCommand(
+            rawMessage = "qual é o meu nome?",
+            aiEnabled = false,
+            isOnline = false,
+            userName = "Lucas"
+        )
+        assertEquals(ElizaAction.RecallUserName, recallWithName?.action)
+        assertTrue(recallWithName?.responseText?.contains("Lucas") == true)
+    }
+
+    @Test
+    fun parsesWeatherAlertsAndNotificationsAndCallCommands() {
+        val alertCmd = ElizaCommandEngine.tryHandleCommand("tem alerta de chuva?", aiEnabled = false, isOnline = true)
+        assertTrue(alertCmd?.action is ElizaAction.CheckWeatherAlerts)
+
+        val sunCmd = ElizaCommandEngine.tryHandleCommand("como está o índice uv e sol forte?", aiEnabled = false, isOnline = true)
+        assertTrue(sunCmd?.action is ElizaAction.CheckWeatherAlerts)
+
+        val readNotifs = ElizaCommandEngine.tryHandleCommand("ler minhas notificações", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.ReadNotifications, readNotifs?.action)
+
+        val readMsg = ElizaCommandEngine.tryHandleCommand("ouvir mensagem", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.ReadLatestMessage, readMsg?.action)
+
+        val answerCall = ElizaCommandEngine.tryHandleCommand("atender ligação", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.AnswerCall, answerCall?.action)
+
+        val rejectCall = ElizaCommandEngine.tryHandleCommand("recusar ligação", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.RejectCall, rejectCall?.action)
+
+        val replyMsg = ElizaCommandEngine.tryHandleCommand("responder dizendo já estou chegando", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.ReplyNotification("já estou chegando"), replyMsg?.action)
+    }
+
+    @Test
+    fun evaluatesAdvanceRainStrongSunAndDisasterAlerts() {
+        val hourly = listOf(
+            HourlyForecastPoint(
+                timeIso = "2026-12-07T14:00",
+                precipitationProbability = 80,
+                precipitationMm = 1.6,
+                uvIndex = 9.5,
+                weatherCode = 61,
+                windGustsKmh = 62.0,
+                apparentTempC = 36.0
+            )
+        )
+        val disaster = WeatherAlertItem(
+            type = WeatherAlertType.NATURAL_DISASTER,
+            severity = WeatherAlertSeverity.CRITICAL,
+            title = "Alerta sísmico",
+            message = "Terremoto detectado."
+        )
+
+        val alerts = DeviceWeatherService.evaluateProactiveSafetyAlerts(
+            locationLabel = "São Paulo",
+            currentTempC = 32.0,
+            currentFeelsLikeC = 35.5,
+            currentPrecipMm = 0.0,
+            currentWeatherCode = 1,
+            todayUvMax = 9.5,
+            upcomingHours = hourly,
+            extraDisasterAlert = disaster
+        )
+
+        val types = alerts.map { it.type }.toSet()
+        assertTrue(WeatherAlertType.RAIN_COMING in types)
+        assertTrue(WeatherAlertType.STRONG_SUN_UV in types)
+        assertTrue(WeatherAlertType.EXTREME_HEAT in types)
+        assertTrue(WeatherAlertType.HIGH_WIND in types)
+        assertTrue(WeatherAlertType.NATURAL_DISASTER in types)
     }
 
     @Test
@@ -127,5 +231,137 @@ class ExtendedFeaturesTest {
         assertTrue(ElizaCryptoManager.verifyVoicePassphrase("Confirmar", "", ""))
         assertTrue(ElizaCryptoManager.verifyVoicePassphrase("sim confirmar", "", ""))
         assertFalse(ElizaCryptoManager.verifyVoicePassphrase("abrir spotify", "", ""))
+    }
+
+    @Test
+    fun formatsStatusBarNotificationAnnouncementsWithHonorifics() {
+        val messageItem = CapturedNotificationItem(
+            key = "msg-1",
+            packageName = "com.whatsapp",
+            appName = "WhatsApp",
+            sender = "Rita",
+            messageText = "Oi Paulo, tudo bem?",
+            timestamp = 1000L,
+            isCall = false,
+            isMessage = true,
+            contentIntent = null,
+            answerIntent = null,
+            declineIntent = null,
+            replyAction = null
+        )
+        assertEquals(
+            "Senhor Paulo, você recebeu uma mensagem de Rita no WhatsApp. Deseja que eu a leia?",
+            ElizaNotificationHub.buildAnnouncementPrompt(messageItem, "Paulo")
+        )
+        assertEquals(
+            "Senhor Marcos, você recebeu uma mensagem de Rita no WhatsApp. Deseja que eu a leia?",
+            ElizaNotificationHub.buildAnnouncementPrompt(messageItem, "Senhor Marcos")
+        )
+        assertEquals(
+            "Você recebeu uma mensagem de Rita no WhatsApp. Deseja que eu a leia?",
+            ElizaNotificationHub.buildAnnouncementPrompt(messageItem, null)
+        )
+
+        val callItem = CapturedNotificationItem(
+            key = "call-1",
+            packageName = "com.google.android.dialer",
+            appName = "Telefone",
+            sender = "Ana",
+            messageText = "Chamada recebida",
+            timestamp = 2000L,
+            isCall = true,
+            isMessage = false,
+            contentIntent = null,
+            answerIntent = null,
+            declineIntent = null,
+            replyAction = null
+        )
+        assertEquals(
+            "Senhor Paulo, você está recebendo uma ligação de Ana pelo Telefone. Deseja que eu atenda?",
+            ElizaNotificationHub.buildAnnouncementPrompt(callItem, "Paulo")
+        )
+    }
+
+    @Test
+    fun parsesConversationalNotificationFollowUpDecisions() {
+        assertEquals(
+            ElizaNotificationHub.NotificationFollowUpDecision.ACCEPT,
+            ElizaNotificationHub.parseFollowUpDecision("Sim, pode ler!")
+        )
+        assertEquals(
+            ElizaNotificationHub.NotificationFollowUpDecision.ACCEPT,
+            ElizaNotificationHub.parseFollowUpDecision("desejo")
+        )
+        assertEquals(
+            ElizaNotificationHub.NotificationFollowUpDecision.ACCEPT,
+            ElizaNotificationHub.parseFollowUpDecision("atenda por favor")
+        )
+        assertEquals(
+            ElizaNotificationHub.NotificationFollowUpDecision.DECLINE,
+            ElizaNotificationHub.parseFollowUpDecision("Não, obrigado")
+        )
+        assertEquals(
+            ElizaNotificationHub.NotificationFollowUpDecision.DECLINE,
+            ElizaNotificationHub.parseFollowUpDecision("recusar")
+        )
+    }
+
+    @Test
+    fun extractsSpokenNamesForVoiceEnrollment() {
+        assertEquals("Paulo", SpeakerRecognitionEngine.extractSpokenName("Meu nome é Paulo"))
+        assertEquals("Rita", SpeakerRecognitionEngine.extractSpokenName("Olá Eliza, eu sou a Rita"))
+        assertEquals("Ana Clara", SpeakerRecognitionEngine.extractSpokenName("Pode me chamar de Ana Clara"))
+        assertEquals("Lucas", SpeakerRecognitionEngine.extractSpokenName("Lucas, cadastrar minha voz"))
+    }
+
+    @Test
+    fun identifiesDistinctSyntheticSpeakersAndRejectsSilence() {
+        fun synthVoice(f0Hz: Double, formantBoostHz: Double, durationMs: Int = 1800): ShortArray {
+            val total = (SpeakerRecognitionEngine.SAMPLE_RATE * durationMs) / 1000
+            return ShortArray(total) { i ->
+                val t = i.toDouble() / SpeakerRecognitionEngine.SAMPLE_RATE
+                val s = 0.45 * sin(2.0 * PI * f0Hz * t) +
+                    0.25 * sin(2.0 * PI * (f0Hz * 2.0) * t) +
+                    0.20 * sin(2.0 * PI * formantBoostHz * t) +
+                    0.10 * sin(2.0 * PI * (formantBoostHz * 1.45) * t)
+                (s * 12000.0).toInt().coerceIn(-32767, 32767).toShort()
+            }
+        }
+
+        val pauloEnroll = synthVoice(f0Hz = 115.0, formantBoostHz = 520.0)
+        val ritaEnroll = synthVoice(f0Hz = 238.0, formantBoostHz = 1650.0)
+
+        val pauloPrint = SpeakerRecognitionEngine.extractVoiceprint(pauloEnroll)
+        val ritaPrint = SpeakerRecognitionEngine.extractVoiceprint(ritaEnroll)
+        assertNotNull(pauloPrint)
+        assertNotNull(ritaPrint)
+        assertTrue(pauloPrint!!.quality.isSufficientForEnrollment)
+        assertTrue(ritaPrint!!.quality.isSufficientForEnrollment)
+
+        val serialized = SpeakerRecognitionEngine.serializeEmbedding(pauloPrint.embedding)
+        val deserialized = SpeakerRecognitionEngine.deserializeEmbedding(serialized)
+        assertNotNull(deserialized)
+
+        val merged = SpeakerRecognitionEngine.mergeEmbeddings(deserialized!!, 1, pauloPrint.embedding)
+        val candidates = listOf(
+            EnrolledVoiceCandidate(1L, "Paulo", isOwner = true, isAllowed = true, embedding = merged),
+            EnrolledVoiceCandidate(2L, "Rita", isOwner = false, isAllowed = false, embedding = ritaPrint.embedding)
+        )
+
+        val pauloProbe = synthVoice(f0Hz = 118.0, formantBoostHz = 535.0, durationMs = 1200)
+        val pauloMatch = SpeakerRecognitionEngine.identifySpeaker(pauloProbe, candidates)
+        assertTrue(pauloMatch is SpeakerMatchResult.Matched)
+        assertEquals("Paulo", (pauloMatch as SpeakerMatchResult.Matched).candidate.profileName)
+        assertTrue(pauloMatch.candidate.isOwner)
+
+        val ritaProbe = synthVoice(f0Hz = 234.0, formantBoostHz = 1620.0, durationMs = 1200)
+        val ritaMatch = SpeakerRecognitionEngine.identifySpeaker(ritaProbe, candidates)
+        assertTrue(ritaMatch is SpeakerMatchResult.Matched)
+        assertEquals("Rita", (ritaMatch as SpeakerMatchResult.Matched).candidate.profileName)
+        assertFalse(ritaMatch.candidate.isAllowed)
+
+        val silentSamples = ShortArray(SpeakerRecognitionEngine.SAMPLE_RATE) { 5 }
+        val quietResult = SpeakerRecognitionEngine.identifySpeaker(silentSamples, candidates)
+        assertTrue(quietResult is SpeakerMatchResult.AudioTooQuiet)
     }
 }
