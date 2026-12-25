@@ -31,6 +31,10 @@ object InternetLookupService {
 
     private val ptBrLocale = Locale.forLanguageTag("pt-BR")
     private val urlRegex = Regex("https?://[^\\s\\])>\"']+", RegexOption.IGNORE_CASE)
+    private val domainRegex = Regex(
+        "\\b(?:[a-zA-Z0-9-]+\\.)+(?:com(?:\\.br)?|org(?:\\.br)?|net|gov(?:\\.br)?|edu(?:\\.br)?|io|dev|ai|app|br)\\b(?:/[^\\s\\])>\"']*)?",
+        RegexOption.IGNORE_CASE
+    )
 
     private val liveTriggerTerms = listOf(
         "noticia", "noticias", "manchete", "acontecendo", "ultimas",
@@ -39,13 +43,26 @@ object InternetLookupService {
         "dolar", "euro", "bitcoin", "btc", "cotacao", "cambio", "ibovespa", "acao", "acoes",
         "placar", "jogo", "partida", "campeonato", "brasileirao", "tabela", "ganhou", "campeao",
         "preco", "quanto custa", "valor do", "valor da",
-        "pesquise e me diga", "pesquise e responda", "busque na internet", "na internet", "no google",
-        "site", "link", "pagina", "resuma esse link", "leia esse site",
-        "quem e o presidente", "quem e o prefeito", "quem e o governador"
+        "pesquise", "pesquisar", "busque", "buscar", "procure", "procurar",
+        "na internet", "no google", "na web", "navegador",
+        "site", "link", "pagina", "portal", "resuma esse link", "leia esse site",
+        "portfolio", "criador", "paulo farias",
+        "quem e ", "o que e ", "onde fica ", "qual e o ", "quais sao "
     )
 
+    fun extractTargetUrl(query: String): String? {
+        urlRegex.find(query)?.value?.let { return it }
+        val domain = domainRegex.find(query)?.value
+        if (domain != null) return "https://$domain"
+        val norm = stripAccents(query.lowercase(ptBrLocale))
+        if (norm.contains("portfolio") || norm.contains("paulo farias")) {
+            return com.example.domain.ElizaIdentityAndCapabilities.CREATOR_PORTFOLIO_URL
+        }
+        return null
+    }
+
     fun needsLiveInternetLookup(query: String): Boolean {
-        if (urlRegex.containsMatchIn(query)) return true
+        if (extractTargetUrl(query) != null) return true
         val norm = stripAccents(query.lowercase(ptBrLocale))
         return liveTriggerTerms.any { norm.contains(it) }
     }
@@ -53,7 +70,7 @@ object InternetLookupService {
     suspend fun gatherContextIfNeeded(query: String): InternetLookupContext? =
         withContext(Dispatchers.IO) {
             val nowText = SimpleDateFormat("EEEE, dd/MM/yyyy 'às' HH:mm", ptBrLocale).format(Date())
-            val directUrl = urlRegex.find(query)?.value
+            val directUrl = extractTargetUrl(query)
             val shouldFetch = needsLiveInternetLookup(query)
             if (!shouldFetch && directUrl == null) {
                 return@withContext null
@@ -63,7 +80,7 @@ object InternetLookupService {
 
             if (directUrl != null) {
                 fetchReadableWebPage(directUrl)?.let { pageText ->
-                    sections.add("Conteúdo obtido da URL ($directUrl):\n$pageText")
+                    sections.add("Conteúdo obtido da página ($directUrl):\n$pageText")
                 }
             }
 
@@ -78,8 +95,11 @@ object InternetLookupService {
 
             val searchTerms = cleanSearchQuery(query, directUrl)
             if (searchTerms.isNotBlank()) {
+                fetchDuckDuckGoResults(searchTerms)?.let { webResults ->
+                    sections.add("Resultados gerais da internet (DuckDuckGo):\n$webResults")
+                }
                 fetchGoogleNewsRss(searchTerms)?.let { news ->
-                    sections.add("Resultados recentes da web e notícias (Google News):\n$news")
+                    sections.add("Notícias recentes (Google News):\n$news")
                 }
                 fetchWikipediaExtract(searchTerms)?.let { wiki ->
                     sections.add("Resumo enciclopédico (Wikipédia):\n$wiki")
@@ -98,6 +118,74 @@ object InternetLookupService {
                 summaryText = sections.joinToString("\n\n")
             )
         }
+
+    private fun fetchDuckDuckGoResults(query: String, maxResults: Int = 5): String? {
+        return try {
+            val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
+            val html = httpGet("https://html.duckduckgo.com/html/?q=$encoded&kl=br-pt", maxBytes = 200_000)
+                ?: return null
+            parseDuckDuckGoHtml(html, maxResults)
+        } catch (e: Exception) {
+            Log.w(TAG, "DuckDuckGo web search failed", e)
+            null
+        }
+    }
+
+    internal fun parseDuckDuckGoHtml(html: String, maxResults: Int = 5): String? {
+        val anchorRegex = Regex(
+            "(?is)<a[^>]*class=\"[^\"]*result__a[^\"]*\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>"
+        )
+        val snippetRegex = Regex(
+            "(?is)<(?:a|div)[^>]*class=\"[^\"]*result__snippet[^\"]*\"[^>]*>(.*?)</(?:a|div)>"
+        )
+        val anchors = anchorRegex.findAll(html).toList()
+        if (anchors.isEmpty()) return null
+
+        val snippets = snippetRegex.findAll(html).map { cleanHtmlText(it.groupValues[1]) }.toList()
+        val lines = mutableListOf<String>()
+        for ((index, match) in anchors.withIndex()) {
+            if (lines.size >= maxResults) break
+            val rawHref = match.groupValues[1]
+            val title = cleanHtmlText(match.groupValues[2])
+            if (title.isBlank()) continue
+            val resolvedUrl = resolveDuckDuckGoRedirectUrl(rawHref)
+            val snippet = snippets.getOrNull(index).orEmpty()
+            val entry = buildString {
+                append("- ").append(title)
+                if (resolvedUrl.isNotBlank()) append(" [").append(resolvedUrl).append("]")
+                if (snippet.isNotBlank()) append(": ").append(snippet.take(220))
+            }
+            lines.add(entry)
+        }
+        return lines.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    }
+
+    private fun resolveDuckDuckGoRedirectUrl(rawHref: String): String {
+        val decodedHref = rawHref.replace("&amp;", "&")
+        val uddgMatch = Regex("[?&]uddg=([^&]+)").find(decodedHref)
+        return if (uddgMatch != null) {
+            runCatching {
+                java.net.URLDecoder.decode(uddgMatch.groupValues[1], StandardCharsets.UTF_8.name())
+            }.getOrDefault(decodedHref)
+        } else if (decodedHref.startsWith("//")) {
+            "https:$decodedHref"
+        } else {
+            decodedHref
+        }
+    }
+
+    private fun cleanHtmlText(raw: String): String {
+        return raw
+            .replace(Regex("(?s)<[^>]+>"), " ")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
 
     private fun fetchCurrencyRates(): String? {
         return try {
@@ -216,13 +304,7 @@ object InternetLookupService {
                 .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
                 .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
                 .replace(Regex("(?is)<noscript[^>]*>.*?</noscript>"), " ")
-            val plain = noScripts
-                .replace(Regex("(?s)<[^>]+>"), " ")
-                .replace("&nbsp;", " ")
-                .replace("&amp;", "&")
-                .replace("&quot;", "\"")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            val plain = cleanHtmlText(noScripts)
             plain.take(MAX_WEB_PAGE_CHARS).ifBlank { null }
         } catch (e: Exception) {
             Log.w(TAG, "Web page fetch failed for $urlString", e)
@@ -233,11 +315,12 @@ object InternetLookupService {
     private fun cleanSearchQuery(query: String, directUrl: String?): String {
         var cleaned = query
         if (directUrl != null) {
-            cleaned = cleaned.replace(directUrl, " ")
+            val withoutScheme = directUrl.removePrefix("https://").removePrefix("http://")
+            cleaned = cleaned.replace(directUrl, " ").replace(withoutScheme, " ")
         }
         return cleaned
-            .replace(Regex("(?i)^(?:eliza|jarvis)[,:]?\\s*"), "")
-            .replace(Regex("(?i)^(?:por\\s+favor\\s+)?(?:pesquise|pesquisar|busque|buscar|procure|procurar|me\\s+diga|responda|veja|consulte)\\s+(?:na\\s+internet|na\\s+web|no\\s+google)?\\s*(?:e\\s+me\\s+(?:diga|responda)\\s+)?(?:sobre|por)?\\s*"), "")
+            .replace(Regex("(?i)^(?:eliza|elisa|jarvis)[,:]?\\s*"), "")
+            .replace(Regex("(?i)^(?:por\\s+favor\\s+)?(?:pesquise|pesquisar|busque|buscar|procure|procurar|me\\s+diga|responda|veja|consulte)\\s+(?:na\\s+internet|na\\s+web|no\\s+google|no\\s+navegador)?\\s*(?:e\\s+me\\s+(?:diga|responda)\\s+)?(?:sobre|por)?\\s*"), "")
             .trim()
             .trim('?', '!', '.', ':', ' ')
             .take(120)
@@ -249,7 +332,7 @@ object InternetLookupService {
             instanceFollowRedirects = true
             connectTimeout = NET_TIMEOUT_MS
             readTimeout = NET_TIMEOUT_MS
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Android; ElizaAI/1.0)")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; ElizaAI/1.0)")
         }
         return try {
             if (conn.responseCode in 200..299) {

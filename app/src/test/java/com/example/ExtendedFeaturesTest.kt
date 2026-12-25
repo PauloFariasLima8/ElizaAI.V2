@@ -12,6 +12,10 @@ import com.example.system.HourlyForecastPoint
 import com.example.system.WeatherAlertItem
 import com.example.system.WeatherAlertSeverity
 import com.example.system.WeatherAlertType
+import com.example.files.ProjectSourceFile
+import com.example.projects.AuditSeverity
+import com.example.projects.ProjectWorkspaceEngine
+import com.example.projects.ProvisionTemplateKind
 import com.example.voice.EnrolledVoiceCandidate
 import com.example.voice.SpeakerMatchResult
 import com.example.voice.SpeakerRecognitionEngine
@@ -363,5 +367,59 @@ class ExtendedFeaturesTest {
         val silentSamples = ShortArray(SpeakerRecognitionEngine.SAMPLE_RATE) { 5 }
         val quietResult = SpeakerRecognitionEngine.identifySpeaker(silentSamples, candidates)
         assertTrue(quietResult is SpeakerMatchResult.AudioTooQuiet)
+    }
+
+    @Test
+    fun detectsProjectStacksAuditsRisksAndBuildsProvisionTemplates() {
+        val androidStack = ProjectWorkspaceEngine.detectStack(
+            paths = listOf("app/build.gradle.kts", "app/src/main/java/com/example/MainActivity.kt"),
+            sampleTextMap = mapOf("app/build.gradle.kts" to "android { compose = true }")
+        )
+        assertTrue(androidStack.contains("Android"))
+
+        val nodeStack = ProjectWorkspaceEngine.detectStack(
+            paths = listOf("package.json", "src/index.ts", "Dockerfile"),
+            sampleTextMap = mapOf("package.json" to """{"dependencies":{"react":"^19.0.0","vite":"^6.0.0"}}""")
+        )
+        assertTrue(nodeStack.contains("React + Vite"))
+
+        val riskyFiles = listOf(
+            ProjectSourceFile(
+                relativePath = "src/config.ts",
+                content = """
+                    const apiKey = "sk-live-secret-1234567890abcdef";
+                    const endpoint = "http://api.meuservico.com/v1/users";
+                    const query = "SELECT * FROM users WHERE id = " + userId;
+                    // TODO: corrigir validacao
+                """.trimIndent(),
+                sizeBytes = 250L,
+                lineCount = 4
+            )
+        )
+        val findings = ProjectWorkspaceEngine.auditProjectFiles(riskyFiles)
+        assertTrue(findings.any { it.severity == AuditSeverity.CRITICAL && it.title.contains("OpenAI") || it.title.contains("API") })
+        assertTrue(findings.any { it.severity == AuditSeverity.WARNING && it.title.contains("HTTP") })
+        assertTrue(findings.any { it.severity == AuditSeverity.CRITICAL && it.title.contains("SQL") })
+        assertTrue(findings.any { it.title.contains(".gitignore") })
+
+        val dockerFiles = ProjectWorkspaceEngine.buildTemplateFiles(
+            kind = ProvisionTemplateKind.DOCKER_STACK,
+            projectName = "MinhaApi",
+            detectedStack = "Python FastAPI"
+        )
+        assertEquals(3, dockerFiles.size)
+        assertTrue(dockerFiles.any { it.relativePath == "Dockerfile" && it.content.contains("uvicorn") })
+        assertTrue(dockerFiles.any { it.relativePath == "docker-compose.yml" })
+
+        val fastApiFiles = ProjectWorkspaceEngine.buildTemplateFiles(
+            kind = ProvisionTemplateKind.STARTER_PYTHON_FASTAPI,
+            projectName = "ApiEliza",
+            detectedStack = "Python FastAPI"
+        )
+        assertTrue(fastApiFiles.any { it.relativePath == "app/main.py" && it.content.contains("FastAPI") })
+
+        assertEquals("google/gson", ProjectWorkspaceEngine.normalizeGithubRepoSlug("https://github.com/google/gson.git"))
+        assertEquals("openai/openai-node", ProjectWorkspaceEngine.normalizeGithubRepoSlug("openai/openai-node"))
+        assertNull(ProjectWorkspaceEngine.normalizeGithubRepoSlug("invalido"))
     }
 }

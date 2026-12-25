@@ -90,23 +90,9 @@ object MusicPlaybackPreserver {
 
     fun isMusicPlaying(context: Context): Boolean {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (audioManager != null) {
-            if (audioManager.isMusicActive) {
-                return true
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val hasMediaPlayback = runCatching {
-                    audioManager.activePlaybackConfigurations.any { cfg ->
-                        val usage = cfg.audioAttributes.usage
-                        usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
-                    }
-                }.getOrDefault(false)
-                if (hasMediaPlayback) {
-                    return true
-                }
-            }
+        if (audioManager != null && audioManager.isMusicActive) {
+            return true
         }
-
         return findPlayingController(context) != null
     }
 
@@ -193,7 +179,7 @@ object MusicPlaybackPreserver {
     private fun findPlayingController(context: Context): MediaController? {
         return getActiveMediaControllers(context).firstOrNull { controller ->
             val state = controller.playbackState?.state
-            state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
+            state == PlaybackState.STATE_PLAYING
         }
     }
 

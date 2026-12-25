@@ -24,7 +24,7 @@ import kotlin.math.max
 private const val TAG = "DeviceFileManager"
 private const val MAX_TEXT_CHARS = 60_000
 private const val MAX_INLINE_BYTES = 18 * 1024 * 1024 // < 20 MB Firebase AI Logic limit
-private const val MAX_IMAGE_DIMENSION = 1536
+private const val MAX_IMAGE_DIMENSION = 1024
 
 sealed interface FilePayload {
     data class TextContent(val text: String) : FilePayload
@@ -70,6 +70,23 @@ data class CreatedDeviceFile(
     val sizeBytes: Long
 )
 
+data class ProjectSourceFile(
+    val relativePath: String,
+    val content: String,
+    val sizeBytes: Long,
+    val lineCount: Int
+)
+
+data class ProvisionFileSpec(
+    val relativePath: String,
+    val content: String
+)
+
+private val SKIPPED_PROJECT_DIRS = setOf(
+    ".git", "node_modules", "build", ".gradle", "dist", ".next", ".nuxt",
+    "target", "__pycache__", ".venv", "venv", "bin", "obj", ".idea", ".dart_tool"
+)
+
 class DeviceFileManager(private val context: Context) {
 
     private val resolver: ContentResolver = context.applicationContext.contentResolver
@@ -83,6 +100,50 @@ class DeviceFileManager(private val context: Context) {
         } catch (e: SecurityException) {
             Log.d(TAG, "Persistable permission not available for $uri (expected for Photo Picker)")
         }
+    }
+
+    fun tryTakePersistableReadWritePermission(uri: Uri): Boolean {
+        return try {
+            resolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+            true
+        } catch (e: SecurityException) {
+            try {
+                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                false
+            } catch (e2: SecurityException) {
+                Log.d(TAG, "Persistable RW permission not available for $uri")
+                false
+            }
+        }
+    }
+
+    fun extractTreeDisplayName(treeUri: Uri): String {
+        runCatching {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            resolver.query(
+                rootUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val col = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    if (col >= 0 && !cursor.isNull(col)) {
+                        val name = cursor.getString(col)?.trim()
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        }
+        return Uri.decode(treeUri.lastPathSegment ?: "Projeto")
+            .substringAfterLast(':')
+            .substringAfterLast('/')
+            .ifBlank { "Projeto Local" }
     }
 
     suspend fun readFile(uri: Uri): Result<AttachedDeviceFile> = withContext(Dispatchers.IO) {
@@ -181,6 +242,262 @@ class DeviceFileManager(private val context: Context) {
             }
         }
 
+    suspend fun scanProjectTree(
+        treeUri: Uri,
+        maxFiles: Int = 55,
+        maxTotalChars: Int = 180_000
+    ): Result<List<ProjectSourceFile>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val collected = mutableListOf<ProjectSourceFile>()
+            var remainingChars = maxTotalChars
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+
+            fun walk(parentDocId: String, prefix: String, depth: Int) {
+                if (depth > 5 || collected.size >= maxFiles || remainingChars <= 200) return
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE
+                )
+                val subDirs = mutableListOf<Pair<String, String>>()
+                val files = mutableListOf<Triple<String, String, Long>>()
+
+                resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+
+                    while (cursor.moveToNext()) {
+                        val childId = cursor.getString(idCol) ?: continue
+                        val childName = cursor.getString(nameCol) ?: continue
+                        val childMime = cursor.getString(mimeCol) ?: "application/octet-stream"
+                        val childSize = if (!cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+
+                        if (childMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (childName !in SKIPPED_PROJECT_DIRS) {
+                                subDirs += childId to childName
+                            }
+                        } else if (childSize <= 180_000L && isTextLikeMimeType(childMime, childName)) {
+                            files += Triple(childId, childName, childSize)
+                        }
+                    }
+                }
+
+                for ((fileId, fileName, fileSize) in files.sortedBy { it.second.lowercase() }) {
+                    if (collected.size >= maxFiles || remainingChars <= 200) break
+                    val relPath = if (prefix.isEmpty()) fileName else "$prefix/$fileName"
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, fileId)
+                    val content = runCatching { readUtf8Text(docUri, minOf(24_000, remainingChars)) }.getOrNull() ?: continue
+                    remainingChars -= content.length
+                    collected += ProjectSourceFile(
+                        relativePath = relPath,
+                        content = content,
+                        sizeBytes = if (fileSize > 0L) fileSize else content.toByteArray().size.toLong(),
+                        lineCount = content.lines().size
+                    )
+                }
+
+                for ((dirId, dirName) in subDirs.sortedBy { it.second.lowercase() }) {
+                    if (collected.size >= maxFiles || remainingChars <= 200) break
+                    val nextPrefix = if (prefix.isEmpty()) dirName else "$prefix/$dirName"
+                    walk(dirId, nextPrefix, depth + 1)
+                }
+            }
+
+            walk(rootDocId, "", 0)
+            collected
+        }
+    }
+
+    suspend fun writeFileInProjectTree(
+        treeUri: Uri,
+        relativePath: String,
+        content: String
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanSegments = relativePath.trim('/')
+                .split('/')
+                .map { it.trim() }
+                .filter { it.isNotBlank() && it != "." && it != ".." }
+            require(cleanSegments.isNotEmpty()) { "Caminho de arquivo inválido." }
+
+            var currentParentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            for (dirName in cleanSegments.dropLast(1)) {
+                val existingDirId = findChildDocumentId(treeUri, currentParentDocId, dirName, wantDirectory = true)
+                currentParentDocId = if (existingDirId != null) {
+                    existingDirId
+                } else {
+                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentParentDocId)
+                    val createdDirUri = DocumentsContract.createDocument(
+                        resolver,
+                        parentUri,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        dirName
+                    ) ?: throw IllegalStateException("Sem permissão de escrita para criar pasta \"$dirName\".")
+                    DocumentsContract.getDocumentId(createdDirUri)
+                }
+            }
+
+            val fileName = cleanSegments.last()
+            val existingFileId = findChildDocumentId(treeUri, currentParentDocId, fileName, wantDirectory = false)
+            val targetFileUri = if (existingFileId != null) {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, existingFileId)
+            } else {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentParentDocId)
+                val mime = guessProvisionMimeType(fileName)
+                DocumentsContract.createDocument(resolver, parentUri, mime, fileName)
+                    ?: throw IllegalStateException("Não foi possível criar \"$relativePath\" na pasta vinculada.")
+            }
+
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            resolver.openOutputStream(targetFileUri, "wt")?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: resolver.openOutputStream(targetFileUri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: throw IllegalStateException("Não foi possível gravar o conteúdo em \"$relativePath\".")
+
+            targetFileUri
+        }
+    }
+
+    suspend fun createProjectFilesInDownloads(
+        projectName: String,
+        files: List<ProvisionFileSpec>
+    ): Result<List<CreatedDeviceFile>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeProject = projectName.trim()
+                .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+                .trim('_')
+                .ifBlank { "ProjetoEliza" }
+
+            val created = mutableListOf<CreatedDeviceFile>()
+            for (spec in files) {
+                val cleanSegments = spec.relativePath.trim('/')
+                    .split('/')
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && it != "." && it != ".." }
+                if (cleanSegments.isEmpty()) continue
+
+                val fileName = cleanSegments.last()
+                val subPath = cleanSegments.dropLast(1).joinToString("/")
+                val bytes = spec.content.toByteArray(Charsets.UTF_8)
+                val preferredMime = guessProvisionMimeType(fileName)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val relDir = if (subPath.isEmpty()) {
+                        "${Environment.DIRECTORY_DOWNLOADS}/ElizaAI/Projetos/$safeProject"
+                    } else {
+                        "${Environment.DIRECTORY_DOWNLOADS}/ElizaAI/Projetos/$safeProject/$subPath"
+                    }
+                    val itemUri = insertMediaStoreDownload(fileName, preferredMime, relDir)
+                        ?: insertMediaStoreDownload(fileName, "text/plain", relDir)
+                        ?: throw IllegalStateException("Não foi possível criar \"$fileName\" em Downloads.")
+
+                    try {
+                        resolver.openOutputStream(itemUri)?.use { out ->
+                            out.write(bytes)
+                            out.flush()
+                        } ?: throw IllegalStateException("Erro ao gravar \"$fileName\".")
+                        resolver.update(
+                            itemUri,
+                            ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                            null,
+                            null
+                        )
+                    } catch (e: Exception) {
+                        runCatching { resolver.delete(itemUri, null, null) }
+                        throw e
+                    }
+
+                    created += CreatedDeviceFile(
+                        uri = itemUri,
+                        displayName = spec.relativePath,
+                        mimeType = preferredMime,
+                        locationDescription = "Downloads/ElizaAI/Projetos/$safeProject/${spec.relativePath}",
+                        sizeBytes = bytes.size.toLong()
+                    )
+                } else {
+                    val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
+                    val rootDir = File(baseDir, "ElizaAI/Projetos/$safeProject")
+                    val targetDir = if (subPath.isEmpty()) rootDir else File(rootDir, subPath)
+                    targetDir.mkdirs()
+                    val targetFile = File(targetDir, fileName)
+                    targetFile.writeBytes(bytes)
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        targetFile
+                    )
+                    created += CreatedDeviceFile(
+                        uri = uri,
+                        displayName = spec.relativePath,
+                        mimeType = preferredMime,
+                        locationDescription = "Documentos/ElizaAI/Projetos/$safeProject/${spec.relativePath}",
+                        sizeBytes = bytes.size.toLong()
+                    )
+                }
+            }
+            created
+        }
+    }
+
+    private fun insertMediaStoreDownload(fileName: String, mimeType: String, relDir: String): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            put(MediaStore.Downloads.RELATIVE_PATH, relDir)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        return runCatching {
+            resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        }.getOrNull()
+    }
+
+    private fun findChildDocumentId(
+        treeUri: Uri,
+        parentDocId: String,
+        targetName: String,
+        wantDirectory: Boolean
+    ): String? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(nameCol) ?: continue
+                val mime = cursor.getString(mimeCol) ?: ""
+                val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                if (name == targetName && isDir == wantDirectory) {
+                    return cursor.getString(idCol)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun guessProvisionMimeType(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".md") -> "text/markdown"
+            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
+            lower.endsWith(".xml") -> "text/xml"
+            else -> "text/plain"
+        }
+    }
+
     suspend fun createTextFile(
         fileName: String,
         contentText: String
@@ -274,19 +591,19 @@ class DeviceFileManager(private val context: Context) {
         return displayName to size
     }
 
-    private fun readUtf8Text(uri: Uri): String {
+    private fun readUtf8Text(uri: Uri, maxChars: Int = MAX_TEXT_CHARS): String {
         resolver.openInputStream(uri)?.use { stream ->
             val reader = stream.bufferedReader(Charsets.UTF_8)
             val buffer = CharArray(4096)
             val sb = StringBuilder()
             var read = reader.read(buffer)
-            while (read != -1 && sb.length < MAX_TEXT_CHARS) {
-                val toAppend = minOf(read, MAX_TEXT_CHARS - sb.length)
+            while (read != -1 && sb.length < maxChars) {
+                val toAppend = minOf(read, maxChars - sb.length)
                 sb.append(buffer, 0, toAppend)
                 read = reader.read(buffer)
             }
             if (read != -1) {
-                sb.append("\n… [conteúdo truncado em $MAX_TEXT_CHARS caracteres]")
+                sb.append("\n… [conteúdo truncado em $maxChars caracteres]")
             }
             return sb.toString()
         }
@@ -339,7 +656,23 @@ class DeviceFileManager(private val context: Context) {
                 val sec = totalSec % 60L
                 durationLabel = String.format("%d:%02d", min, sec)
             }
-            preview = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val rawFrame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (rawFrame != null) {
+                val maxSide = max(rawFrame.width, rawFrame.height)
+                preview = if (maxSide > 640) {
+                    val scale = 640f / maxSide.toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        rawFrame,
+                        (rawFrame.width * scale).toInt().coerceAtLeast(1),
+                        (rawFrame.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                    if (scaled !== rawFrame) rawFrame.recycle()
+                    scaled
+                } else {
+                    rawFrame
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Unable to extract video metadata", e)
         } finally {
@@ -365,10 +698,17 @@ class DeviceFileManager(private val context: Context) {
         ) {
             return true
         }
-        val ext = name.substringAfterLast('.', "").lowercase()
+        val lowerName = name.lowercase()
+        if (lowerName in setOf("dockerfile", "makefile", ".gitignore", ".dockerignore", ".env", ".env.example", "procfile", "license")) {
+            return true
+        }
+        val ext = lowerName.substringAfterLast('.', "")
         return ext in setOf(
-            "txt", "md", "csv", "json", "xml", "html", "htm", "css", "js", "ts",
-            "kt", "java", "py", "log", "yaml", "yml", "ini", "conf", "sql"
+            "txt", "md", "csv", "json", "xml", "html", "htm", "css", "scss", "js", "jsx",
+            "ts", "tsx", "kt", "kts", "java", "py", "log", "yaml", "yml", "ini", "conf",
+            "sql", "toml", "gradle", "properties", "sh", "bat", "ps1", "tf", "hcl",
+            "dockerfile", "dart", "go", "rs", "rb", "php", "c", "cpp", "h", "cs",
+            "swift", "vue", "svelte", "rules"
         )
     }
 

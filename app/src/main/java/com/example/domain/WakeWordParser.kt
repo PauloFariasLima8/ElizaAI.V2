@@ -14,7 +14,7 @@ object WakeWordParser {
     private val ptBrLocale = Locale.forLanguageTag("pt-BR")
 
     private val wakePrefixRegex = Regex(
-        pattern = "^(?:(?:ei|oi|ola|ok|hey|fala|alo|e\\s+ai|bom\\s+dia|boa\\s+tarde|boa\\s+noite|escuta|escuta\\s+aqui|o|a)[,\\s]+)?(?:eliza|elisa|heliza|helisa|aliza|alisa|jarvis)\\b[\\s,.:;!?-]*(.*)$",
+        pattern = "^(?:(?:ei|oi|ola|ok|hey|fala|alo|e\\s+ai|bom\\s+dia|boa\\s+tarde|boa\\s+noite|escuta|escuta\\s+aqui|o|a)[,\\s]+)?(?:eliza|elisa|elissa|elyza|iliza|ilisa|heliza|helisa|aliza|alisa|e\\s+liza|e\\s+lisa|jarvis)\\b[\\s,.:;!?-]*(.*)$",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 

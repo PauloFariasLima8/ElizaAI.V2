@@ -264,3 +264,40 @@ interface AiProviderDao {
     @Query("DELETE FROM ai_providers WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
+
+@Entity(tableName = "project_workspaces")
+data class ProjectWorkspaceEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val normalizedName: String,
+    val sourceType: String, // SAF_FOLDER, GITHUB, GENERATED
+    val treeUriString: String = "",
+    val githubRepo: String = "",
+    val detectedStack: String = "Projeto Geral",
+    val webhookUrl: String = "",
+    val encryptedWebhookToken: String = "",
+    val lastReviewSummary: String = "",
+    val lastAuditedAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Dao
+interface ProjectWorkspaceDao {
+    @Query("SELECT * FROM project_workspaces ORDER BY lastAuditedAt DESC, createdAt DESC")
+    fun observeAll(): Flow<List<ProjectWorkspaceEntity>>
+
+    @Query("SELECT * FROM project_workspaces ORDER BY lastAuditedAt DESC, createdAt DESC")
+    suspend fun getAllOnce(): List<ProjectWorkspaceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(workspace: ProjectWorkspaceEntity): Long
+
+    @Query("UPDATE project_workspaces SET detectedStack = :stack, lastReviewSummary = :summary, lastAuditedAt = :auditedAt WHERE id = :id")
+    suspend fun updateAudit(id: Long, stack: String, summary: String, auditedAt: Long)
+
+    @Query("UPDATE project_workspaces SET webhookUrl = :webhookUrl, encryptedWebhookToken = :encryptedToken WHERE id = :id")
+    suspend fun updateWebhook(id: Long, webhookUrl: String, encryptedToken: String)
+
+    @Query("DELETE FROM project_workspaces WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}

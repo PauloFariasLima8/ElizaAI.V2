@@ -75,6 +75,7 @@ import com.example.data.repository.DecryptedMemoryItem
 import com.example.data.repository.SpeakerVoiceProfile
 import com.example.security.BiometricCapabilityStatus
 import com.example.service.ElizaAutonomousWorker
+import com.example.ui.AiProviderStatusBanner
 import com.example.ui.components.LiquidGlassPill
 import com.example.ui.components.liquidGlassBorder
 import com.example.ui.theme.ElizaGlassFill
@@ -102,6 +103,7 @@ internal fun ControlCenterDialog(
     tasks: List<TaskEntity>,
     healthLogs: List<HealthLogEntity>,
     aiProviders: List<AiProviderEntity>,
+    aiProviderStatusBanner: AiProviderStatusBanner? = null,
     onToggleLocalPrivacy: (Boolean) -> Unit,
     onToggleInternetAccess: (Boolean) -> Unit,
     onToggleWeatherSafetyAlerts: (Boolean) -> Unit,
@@ -250,6 +252,7 @@ internal fun ControlCenterDialog(
                     0 -> AiOrchestrationTab(
                         preferences = preferences,
                         aiProviders = aiProviders,
+                        statusBanner = aiProviderStatusBanner,
                         onSelectOrchestrationMode = onSelectOrchestrationMode,
                         onAddAiProvider = onAddAiProvider,
                         onToggleAiProvider = onToggleAiProvider,
@@ -391,8 +394,8 @@ private fun PrivacyAndPermissionsTab(
         )
 
         ToggleCard(
-            title = "Preservar player de música ao usar microfone",
-            subtitle = "Evita pausar ou fechar sua música na escuta em 2º plano, reduz suavemente o volume na fala e retoma após o comando.",
+            title = "Preservar vídeos e música (YouTube, Instagram, players)",
+            subtitle = "Suspende a escuta automática enquanto vídeos ou músicas tocam para não pausar a reprodução nem ativar o microfone sem parar.",
             checked = preferences.preserveMusicPlaybackEnabled,
             onCheckedChange = onTogglePreserveMusicPlayback,
             testTag = "switch_preserve_music"

@@ -218,7 +218,8 @@ class ElizaAiOrchestrator(
         "Você é parte de um sistema multi-IA orquestrado pela Eliza (assistente estilo Jarvis). " +
             "Responda com precisão, objetividade e naturalidade em português do Brasil sem markdown pesado " +
             "(evite tabelas ou excesso de asteriscos, pois a resposta pode ser lida em voz alta). " +
-            "Use os dados de memória e contexto em tempo real fornecidos quando relevantes."
+            "Use os dados de memória e contexto em tempo real fornecidos quando relevantes.\n\n" +
+            com.example.domain.ElizaIdentityAndCapabilities.buildAiIdentityAndCapabilitiesContext()
 
     suspend fun orchestrateReply(
         userMessage: String,
@@ -441,6 +442,7 @@ class ElizaAiOrchestrator(
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "External AI ${primaryProvider.displayName} failed; falling back to Eliza Gemini", e)
+            val errDetail = e.message?.take(120) ?: "erro de conexão"
             val fallbackReply = builtInAi.streamReply(
                 userMessage = promptMessage,
                 recentTurns = recentTurns,
@@ -452,7 +454,7 @@ class ElizaAiOrchestrator(
                 onPartialText = onPartialText
             )
             OrchestratedAiResult(
-                text = fallbackReply,
+                text = "$fallbackReply\n\n[Nota do Orquestrador: ${primaryProvider.displayName} falhou ($errDetail) — resposta gerada pelo fallback da Eliza.]",
                 providerLabel = "Gemini (Fallback)"
             )
         }
@@ -573,22 +575,36 @@ class ElizaAiOrchestrator(
         }
 
         val contributions = mutableListOf<Pair<String, String>>()
+        val failedProviders = mutableListOf<String>()
         elizaDeferred.await().getOrNull()?.takeIf { it.isNotBlank() }?.let {
             contributions += "Eliza (Coordenadora)" to it
         }
         specialistDeferreds.forEach { (provider, deferred) ->
-            deferred.await().getOrNull()?.takeIf { it.isNotBlank() }?.let {
-                contributions += "${provider.displayName} (${provider.specialty})" to it
+            val outcome = deferred.await()
+            outcome.onSuccess { ans ->
+                if (ans.isNotBlank()) {
+                    contributions += "${provider.displayName} (${provider.specialty})" to ans
+                }
+            }.onFailure { err ->
+                failedProviders += "${provider.displayName}: ${err.message?.take(90) ?: "sem resposta"}"
             }
         }
 
         if (contributions.isEmpty()) {
-            throw IllegalStateException("Nenhuma IA da equipe conseguiu responder no momento.")
+            val detail = failedProviders.takeIf { it.isNotEmpty() }?.joinToString(" | ")
+                ?: "Nenhuma IA da equipe conseguiu responder no momento."
+            throw IllegalStateException(detail)
+        }
+        val failureSuffix = if (failedProviders.isNotEmpty()) {
+            "\n\n[Sem resposta de: ${failedProviders.joinToString("; ")}]"
+        } else {
+            ""
         }
         if (contributions.size == 1) {
             val only = contributions.first()
-            onPartialText(only.second)
-            return@coroutineScope OrchestratedAiResult(text = only.second, providerLabel = only.first)
+            val text = only.second + failureSuffix
+            onPartialText(text)
+            return@coroutineScope OrchestratedAiResult(text = text, providerLabel = only.first)
         }
 
         val synthesisPrompt = buildString {
@@ -619,7 +635,7 @@ class ElizaAiOrchestrator(
             val fallbackMerged = contributions.joinToString("\n\n") { (name, answer) -> "$name:\n$answer" }
             onPartialText(fallbackMerged)
             fallbackMerged
-        }
+        } + failureSuffix
 
         val activeLabel = buildString {
             append("Equipe: Eliza")
@@ -706,22 +722,35 @@ class ElizaAiOrchestrator(
         }
 
         val contributions = mutableListOf<Pair<String, String>>()
+        val failedProviders = mutableListOf<String>()
         geminiDeferred.await().getOrNull()?.takeIf { it.isNotBlank() }?.let {
             contributions += "Eliza (Gemini)" to it
         }
         externalDeferreds.forEach { (provider, deferred) ->
-            deferred.await().getOrNull()?.takeIf { it.isNotBlank() }?.let {
-                contributions += provider.displayName to it
+            deferred.await().onSuccess { ans ->
+                if (ans.isNotBlank()) {
+                    contributions += provider.displayName to ans
+                }
+            }.onFailure { err ->
+                failedProviders += "${provider.displayName}: ${err.message?.take(90) ?: "sem resposta"}"
             }
         }
 
         if (contributions.isEmpty()) {
-            throw IllegalStateException("Nenhuma das IAs configuradas conseguiu responder no modo Consenso.")
+            val detail = failedProviders.takeIf { it.isNotEmpty() }?.joinToString(" | ")
+                ?: "Nenhuma das IAs configuradas conseguiu responder no modo Consenso."
+            throw IllegalStateException(detail)
+        }
+        val failureSuffix = if (failedProviders.isNotEmpty()) {
+            "\n\n[Sem resposta de: ${failedProviders.joinToString("; ")}]"
+        } else {
+            ""
         }
         if (contributions.size == 1) {
             val only = contributions.first()
-            onPartialText(only.second)
-            return@coroutineScope OrchestratedAiResult(text = only.second, providerLabel = only.first)
+            val text = only.second + failureSuffix
+            onPartialText(text)
+            return@coroutineScope OrchestratedAiResult(text = text, providerLabel = only.first)
         }
 
         // Synthesize a unified response using Eliza
@@ -751,7 +780,7 @@ class ElizaAiOrchestrator(
             val combined = contributions.joinToString("\n\n") { (name, answer) -> "$name:\n$answer" }
             onPartialText(combined)
             combined
-        }
+        } + failureSuffix
 
         val label = "Consenso (${contributions.joinToString(" + ") { it.first }})"
         OrchestratedAiResult(text = synthesized, providerLabel = label)

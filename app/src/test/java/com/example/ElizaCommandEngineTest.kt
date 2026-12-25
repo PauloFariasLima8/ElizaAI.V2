@@ -241,4 +241,22 @@ class ElizaCommandEngineTest {
         val manage = ElizaCommandEngine.tryHandleCommand("gerenciar vozes", aiEnabled = false, isOnline = false)
         assertEquals(ElizaAction.OpenVoiceProfiles, manage?.action)
     }
+
+    @Test
+    fun `project studio review suggestion and provision commands route cleanly`() {
+        val openStudio = ElizaCommandEngine.tryHandleCommand("abrir meus projetos", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.OpenProjectStudio, openStudio?.action)
+
+        val linkFolder = ElizaCommandEngine.tryHandleCommand("conectar pasta do projeto", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.LinkProjectFolder, linkFolder?.action)
+
+        val review = ElizaCommandEngine.tryHandleCommand("revisar código do projeto", aiEnabled = true, isOnline = true)
+        assertTrue(review?.action is ElizaAction.ReviewProjectCode)
+
+        val suggest = ElizaCommandEngine.tryHandleCommand("sugestões para o projeto", aiEnabled = true, isOnline = true)
+        assertTrue(suggest?.action is ElizaAction.SuggestProjectImprovements)
+
+        val provision = ElizaCommandEngine.tryHandleCommand("provisionar Dockerfile", aiEnabled = false, isOnline = false)
+        assertEquals(ElizaAction.ProvisionProjectArtifact("Dockerfile"), provision?.action)
+    }
 }

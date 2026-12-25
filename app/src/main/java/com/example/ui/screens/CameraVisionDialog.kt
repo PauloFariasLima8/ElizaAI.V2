@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,7 +92,9 @@ private const val MAX_VISION_DIMENSION = 1280
 internal fun CameraVisionDialog(
     initialPrompt: String?,
     initialUseFrontCamera: Boolean,
-    onImageCaptured: (bitmap: Bitmap, customPrompt: String?) -> Unit,
+    initialTechnicalMode: Boolean = false,
+    onPickFromGallery: (() -> Unit)? = null,
+    onImageCaptured: (bitmap: Bitmap, customPrompt: String?, technicalSchematicMode: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -103,6 +106,7 @@ internal fun CameraVisionDialog(
         )
     }
     var promptText by remember(initialPrompt) { mutableStateOf(initialPrompt.orEmpty()) }
+    var technicalMode by remember(initialTechnicalMode) { mutableStateOf(initialTechnicalMode) }
     var hasBackCamera by remember { mutableStateOf(true) }
     var hasFrontCamera by remember { mutableStateOf(false) }
     var hasFlashUnit by remember { mutableStateOf(false) }
@@ -270,20 +274,26 @@ internal fun CameraVisionDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.camera_vision_title),
+                            text = if (technicalMode) {
+                                stringResource(R.string.camera_vision_title_technical)
+                            } else {
+                                stringResource(R.string.camera_vision_title)
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                            text = if (technicalMode) {
+                                "Raio-X · Componentes, pinagem e esquemático"
+                            } else if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
                                 "Câmera Frontal · Aponte para o objeto"
                             } else {
                                 "Câmera Traseira · Aponte para o objeto"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (technicalMode) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -371,17 +381,42 @@ internal fun CameraVisionDialog(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val presets = listOf(
-                            "Identificar objeto" to "Identifique este objeto, marca ou tipo e para que serve.",
-                            "Ler texto / rótulo" to "Leia e explique todo texto, rótulo ou código visível neste objeto.",
-                            "Analisar detalhes" to "Faça uma análise detalhada das características e estado deste objeto."
+                        data class VisionPreset(
+                            val label: String,
+                            val prompt: String,
+                            val isTechnical: Boolean
                         )
-                        presets.forEach { (label, fullQuestion) ->
+                        val presets = listOf(
+                            VisionPreset(
+                                label = "Raio-X & Esquemático",
+                                prompt = "Analise esta placa/objeto em detalhes: identifique cada componente, como funciona, especificações, pinagem e gere o esquemático em blocos.",
+                                isTechnical = true
+                            ),
+                            VisionPreset(
+                                label = "Pinagem / Ligações",
+                                prompt = "Mapeie os pinos, barramentos (GPIO, I2C, SPI, UART, alimentação) e como fazer as ligações com segurança.",
+                                isTechnical = true
+                            ),
+                            VisionPreset(
+                                label = "Identificar objeto",
+                                prompt = "Identifique este objeto, marca ou tipo e para que serve.",
+                                isTechnical = false
+                            ),
+                            VisionPreset(
+                                label = "Ler texto / rótulo",
+                                prompt = "Leia e explique todo texto, rótulo ou código visível neste objeto.",
+                                isTechnical = false
+                            )
+                        )
+                        presets.forEach { preset ->
                             LiquidGlassPill(
-                                label = label,
-                                selected = promptText == fullQuestion,
-                                accentColor = MaterialTheme.colorScheme.primary,
-                                onClick = { promptText = fullQuestion }
+                                label = preset.label,
+                                selected = (promptText == preset.prompt) || (preset.label == "Raio-X & Esquemático" && technicalMode && promptText.isBlank()),
+                                accentColor = if (preset.isTechnical) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                onClick = {
+                                    promptText = preset.prompt
+                                    technicalMode = preset.isTechnical
+                                }
                             )
                         }
                     }
@@ -407,69 +442,115 @@ internal fun CameraVisionDialog(
                             .testTag("camera_prompt_input")
                     )
 
-                    Button(
-                        onClick = {
-                            val capture = imageCapture
-                            if (capture == null || isCapturing) return@Button
-                            isCapturing = true
-                            val isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
-                            capture.takePicture(
-                                ContextCompat.getMainExecutor(context),
-                                object : ImageCapture.OnImageCapturedCallback() {
-                                    override fun onCaptureSuccess(image: ImageProxy) {
-                                        val bitmap = try {
-                                            imageProxyToUprightBitmap(image, mirrorHorizontal = isFront)
-                                        } finally {
-                                            image.close()
-                                        }
-                                        runCatching { boundCamera?.cameraControl?.enableTorch(false) }
-                                        isCapturing = false
-                                        if (bitmap != null) {
-                                            onImageCaptured(bitmap, promptText.trim().ifBlank { null })
-                                        } else {
-                                            cameraError = "Não foi possível processar a foto capturada."
-                                        }
-                                    }
-
-                                    override fun onError(exception: ImageCaptureException) {
-                                        Log.e(TAG, "Image capture failed", exception)
-                                        isCapturing = false
-                                        cameraError = "Falha ao capturar imagem da câmera."
-                                    }
-                                }
-                            )
-                        },
-                        enabled = imageCapture != null && !isCapturing && cameraError == null,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(CircleShape)
-                            .minimumInteractiveComponentSize()
-                            .testTag("camera_capture_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (isCapturing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Capturando…")
-                        } else {
-                            Icon(
-                                imageVector = Icons.Filled.CenterFocusStrong,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.camera_vision_capture),
-                                style = MaterialTheme.typography.titleSmall
-                            )
+                        if (onPickFromGallery != null) {
+                            Surface(
+                                onClick = onPickFromGallery,
+                                shape = CircleShape,
+                                color = ElizaGlassFill,
+                                border = liquidGlassBorder(accentColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("camera_gallery_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PhotoLibrary,
+                                        contentDescription = stringResource(R.string.camera_vision_gallery),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.camera_vision_gallery),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                val capture = imageCapture
+                                if (capture == null || isCapturing) return@Button
+                                isCapturing = true
+                                val isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
+                                capture.takePicture(
+                                    ContextCompat.getMainExecutor(context),
+                                    object : ImageCapture.OnImageCapturedCallback() {
+                                        override fun onCaptureSuccess(image: ImageProxy) {
+                                            val bitmap = try {
+                                                imageProxyToUprightBitmap(image, mirrorHorizontal = isFront)
+                                            } finally {
+                                                image.close()
+                                            }
+                                            runCatching { boundCamera?.cameraControl?.enableTorch(false) }
+                                            isCapturing = false
+                                            if (bitmap != null) {
+                                                onImageCaptured(
+                                                    bitmap,
+                                                    promptText.trim().ifBlank { null },
+                                                    technicalMode
+                                                )
+                                            } else {
+                                                cameraError = "Não foi possível processar a foto capturada."
+                                            }
+                                        }
+
+                                        override fun onError(exception: ImageCaptureException) {
+                                            Log.e(TAG, "Image capture failed", exception)
+                                            isCapturing = false
+                                            cameraError = "Falha ao capturar imagem da câmera."
+                                        }
+                                    }
+                                )
+                            },
+                            enabled = imageCapture != null && !isCapturing && cameraError == null,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (technicalMode) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                contentColor = if (technicalMode) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .minimumInteractiveComponentSize()
+                                .testTag("camera_capture_button")
+                        ) {
+                            if (isCapturing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = if (technicalMode) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Capturando…")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.CenterFocusStrong,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (technicalMode) {
+                                        stringResource(R.string.camera_vision_capture_technical)
+                                    } else {
+                                        stringResource(R.string.camera_vision_capture)
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

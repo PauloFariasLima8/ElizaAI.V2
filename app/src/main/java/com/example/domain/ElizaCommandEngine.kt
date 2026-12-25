@@ -39,7 +39,15 @@ sealed interface ElizaAction {
     data object OpenControlCenter : ElizaAction
     data class AddCalendarEvent(val title: String, val location: String?) : ElizaAction
     data class AddTask(val title: String) : ElizaAction
-    data class NavigateGps(val destination: String) : ElizaAction
+    data class NavigateGps(val destination: String, val travelMode: String = "driving") : ElizaAction
+    data object NextNavigationStep : ElizaAction
+    data object PreviousNavigationStep : ElizaAction
+    data object RepeatNavigationStep : ElizaAction
+    data class OpenInBrowser(
+        val url: String,
+        val label: String = "Abrir no navegador",
+        val autoReadAfterLoad: Boolean = false
+    ) : ElizaAction
     data class PlayMusic(val query: String) : ElizaAction
     data class TranslateQuery(val text: String, val targetLanguage: String) : ElizaAction
     data class LogHealth(val logType: String, val summary: String, val value: Float) : ElizaAction
@@ -60,13 +68,20 @@ sealed interface ElizaAction {
     data class ControlMedia(val action: MediaControlAction) : ElizaAction
     data class OpenObjectVisionCamera(
         val prompt: String? = null,
-        val useFrontCamera: Boolean = false
+        val useFrontCamera: Boolean = false,
+        val technicalSchematicMode: Boolean = false
     ) : ElizaAction
     data class EnrollVoiceProfile(val isOwner: Boolean) : ElizaAction
     data object OpenVoiceProfiles : ElizaAction
     data class SetVoiceProfilePermission(val personName: String, val allow: Boolean) : ElizaAction
     data class ToggleVoiceSpeakerLock(val enable: Boolean) : ElizaAction
     data object IdentifyCurrentSpeaker : ElizaAction
+    data object OpenProjectStudio : ElizaAction
+    data object LinkProjectFolder : ElizaAction
+    data class ReviewProjectCode(val focusOrSnippet: String?) : ElizaAction
+    data class SuggestProjectImprovements(val focus: String?) : ElizaAction
+    data class ProvisionProjectArtifact(val target: String) : ElizaAction
+    data class OpenCapabilitiesCenter(val initialTab: Int = 0) : ElizaAction
 }
 
 fun ElizaAction?.isSensitiveAction(): Boolean = when (this) {
@@ -131,11 +146,7 @@ object ElizaCommandEngine {
             )
         }
 
-        if (normalized.contains("quem e voce") || normalized.contains("voce e o jarvis")) {
-            return CommandResult(
-                responseText = "Sou a Eliza, sua assistente pessoal no estilo Jarvis. Posso ajustar o volume do dispositivo, abrir apps, ler suas notificações, avisar sobre chuvas, sol forte e desastres, preparar mensagens no WhatsApp, ler arquivos locais e conversar por voz mesmo offline."
-            )
-        }
+        tryParseIdentityAndCapabilitiesCommand(trimmed, normalized, isOnline, aiEnabled)?.let { return it }
 
         if (normalized == "obrigado" || normalized == "obrigada" || normalized == "valeu" ||
             normalized.contains("obrigado eliza") || normalized.contains("obrigado jarvis")
@@ -143,17 +154,14 @@ object ElizaCommandEngine {
             return CommandResult(responseText = "À disposição, $honorific. É sempre um prazer ajudar.")
         }
 
-        if (normalized == "ajuda" || normalized == "comandos" || normalized.contains("o que voce faz")) {
-            return CommandResult(
-                responseText = "Posso lembrar seu nome, avisar antes de chover, alertar sobre sol forte (UV) e desastres naturais, ler notificações e atender ou recusar ligações, ajustar o volume, mandar mensagens no WhatsApp, abrir apps, ler arquivos e pesquisar na internet."
-            )
-        }
-
         // 1b. Notifications, Messages & Incoming Call Voice Controls (100% offline capable)
         tryParseNotificationAndCallCommand(trimmed, normalized)?.let { return it }
 
         // 1c. Voice Recognition, Enrollment & Multi-Speaker Authorization
         tryParseVoiceProfileCommand(trimmed, normalized)?.let { return it }
+
+        // 1d. Project Studio: Code Review, Suggestions & Provisioning
+        tryParseProjectCommand(trimmed, normalized)?.let { return it }
 
         // 2. Device Volume Control (100% offline capable)
         tryParseVolumeCommand(normalized)?.let { return it }
@@ -435,14 +443,32 @@ object ElizaCommandEngine {
                 )
             }
 
-        Regex("(?i)^(?:navegar\\s+para|como\\s+chegar\\s+em|gps\\s+para|traçar\\s+rota\\s+para)\\s+(.+)$")
-            .find(trimmed)?.let { m ->
-                val dest = m.groupValues[1].trim()
-                return CommandResult(
-                    responseText = "Buscando rota GPS para \"$dest\".",
-                    action = ElizaAction.NavigateGps(dest)
-                )
-            }
+        if (normalized in setOf(
+                "proximo passo", "proximo passo da rota", "avancar passo", "avancar rota",
+                "proxima direcao", "qual o proximo passo"
+            )
+        ) {
+            return CommandResult(
+                responseText = "Avançando para o próximo passo da rota.",
+                action = ElizaAction.NextNavigationStep
+            )
+        }
+
+        if (normalized in setOf("passo anterior", "voltar passo", "voltar na rota")) {
+            return CommandResult(
+                responseText = "Voltando ao passo anterior da rota.",
+                action = ElizaAction.PreviousNavigationStep
+            )
+        }
+
+        if (normalized in setOf("repetir passo", "repetir direcao", "repetir rota", "onde eu viro")) {
+            return CommandResult(
+                responseText = "Repetindo a instrução atual da rota.",
+                action = ElizaAction.RepeatNavigationStep
+            )
+        }
+
+        tryParseNavigationCommand(trimmed, normalized)?.let { return it }
 
         Regex("(?i)^(?:tocar\\s+m[uú]sica|tocar|ouvir\\s+som|tocar\\s+no\\s+spotify)\\s+(?:de\\s+|sobre\\s+|por\\s+)?(.+)$")
             .find(trimmed)?.let { m ->
@@ -503,7 +529,11 @@ object ElizaCommandEngine {
         }
 
         // 9. Internet Search (Google / YouTube / Wikipedia)
-        if (normalized.contains("wikipedia")) {
+        if (normalized.contains("wikipedia") &&
+            !normalized.contains("wikipedia.") &&
+            !normalized.contains("site ") &&
+            !normalized.contains("navegador")
+        ) {
             val topic = trimmed
                 .replace(Regex("(?i)wikip[eé]dia"), "")
                 .replace(Regex("(?i)^\\s*(pesquisar|pesquise|buscar|sobre|na|no)\\s+"), "")
@@ -548,6 +578,9 @@ object ElizaCommandEngine {
         ) {
             return null
         }
+
+        // 9b. Integrated Mini-Browser (explicit sites, URLs, domains, "pesquisar no navegador", or "abrir navegador")
+        tryParseBrowserCommand(trimmed, normalized, isOnline, aiEnabled)?.let { return it }
 
         val webSearchRegex = Regex(
             "(?i)^(?:pesquise|pesquisar|buscar|busque|procure|procurar|google)(?:\\s+na\\s+internet|\\s+na\\s+web|\\s+no\\s+google)?(?:\\s+por|\\s+sobre)?\\s+(.+)$"
@@ -981,7 +1014,63 @@ object ElizaCommandEngine {
             normalized.contains("camera traseira para") ||
             (normalized.contains("camera") && (normalized.contains("identific") || normalized.contains("analis") || normalized.contains("reconhec") || normalized.contains("objeto")))
 
-        if (!explicitVisionTrigger) return null
+        val technicalHardwareKeyword = normalized.contains("placa") ||
+            normalized.contains("circuito") ||
+            normalized.contains("pcb") ||
+            normalized.contains("raspberry") ||
+            normalized.contains("raspiberry") ||
+            normalized.contains("raspi") ||
+            normalized.contains("arduino") ||
+            normalized.contains("esp32") ||
+            normalized.contains("esp8266") ||
+            normalized.contains("esquematico") ||
+            normalized.contains("esquema") ||
+            normalized.contains("pinagem") ||
+            normalized.contains("pinout") ||
+            normalized.contains("gpio") ||
+            normalized.contains("componente") ||
+            normalized.contains("hardware") ||
+            normalized.contains("protoboard") ||
+            normalized.contains("sensor") ||
+            normalized.contains("solda") ||
+            normalized.contains("modulo") ||
+            normalized.contains("raio-x") ||
+            normalized.contains("raio x")
+
+        val hasScanOrCameraIntent = normalized.contains("camera") ||
+            normalized.contains("foto") ||
+            normalized.contains("escan") ||
+            normalized.contains("analis") ||
+            normalized.contains("identific") ||
+            normalized.contains("olhar") ||
+            normalized.contains("olhe") ||
+            normalized.contains("ver ") ||
+            normalized.contains("veja") ||
+            normalized.contains("raio-x") ||
+            normalized.contains("raio x")
+
+        val explicitTechnicalScan = technicalHardwareKeyword && hasScanOrCameraIntent &&
+            (normalized.contains("camera") ||
+                normalized.contains("foto") ||
+                normalized.contains("escan") ||
+                normalized.contains("raio-x") ||
+                normalized.contains("raio x") ||
+                normalized.contains("analisar placa") ||
+                normalized.contains("analise a placa") ||
+                normalized.contains("analisar circuito") ||
+                normalized.contains("analise o circuito") ||
+                normalized.contains("analisar raspberry") ||
+                normalized.contains("analisar raspiberry") ||
+                normalized.contains("analisar arduino") ||
+                normalized.contains("analisar esp32") ||
+                normalized.contains("esquematico da placa") ||
+                normalized.contains("esquematico desse") ||
+                normalized.contains("esquematico deste") ||
+                normalized.contains("componentes desta placa") ||
+                normalized.contains("componentes dessa placa") ||
+                normalized.contains("componentes da placa"))
+
+        if (!explicitVisionTrigger && !explicitTechnicalScan) return null
 
         val useFront = normalized.contains("frontal") ||
             normalized.contains("camera da frente") ||
@@ -991,19 +1080,21 @@ object ElizaCommandEngine {
             "identificar objeto", "analisar objeto", "reconhecer objeto",
             "usar camera", "usar a camera", "use a camera", "camera da eliza",
             "visao da eliza", "abrir camera da eliza", "abrir camera frontal",
-            "abrir camera traseira", "olhar pela camera", "ver pela camera"
+            "abrir camera traseira", "olhar pela camera", "ver pela camera",
+            "analisar placa", "analisar circuito", "raio-x tecnico", "raio x tecnico"
         )
         val customPrompt = if (normalized in genericCameraOnlyPhrases) null else trimmed
 
         return CommandResult(
-            responseText = if (useFront) {
-                "Abrindo a câmera frontal da Eliza para identificar e analisar o objeto."
-            } else {
-                "Abrindo a câmera da Eliza para identificar e analisar o objeto."
+            responseText = when {
+                technicalHardwareKeyword -> "Abrindo o Raio-X Técnico da Eliza para analisar componentes, pinagem e esquemático."
+                useFront -> "Abrindo a câmera frontal da Eliza para identificar e analisar o objeto."
+                else -> "Abrindo a câmera da Eliza para identificar e analisar o objeto."
             },
             action = ElizaAction.OpenObjectVisionCamera(
                 prompt = customPrompt,
-                useFrontCamera = useFront
+                useFrontCamera = useFront,
+                technicalSchematicMode = technicalHardwareKeyword
             )
         )
     }
@@ -1115,6 +1206,355 @@ object ElizaCommandEngine {
             return CommandResult(
                 responseText = "Abrindo os perfis de voz cadastrados.",
                 action = ElizaAction.OpenVoiceProfiles
+            )
+        }
+
+        return null
+    }
+
+    private fun tryParseProjectCommand(trimmed: String, normalized: String): CommandResult? {
+        if (normalized.contains("meus projetos") ||
+            normalized.contains("abrir projetos") ||
+            normalized.contains("abrir o projeto") ||
+            normalized.contains("estudio de projetos") ||
+            normalized.contains("gerenciar projetos") ||
+            normalized.contains("ajudar com meus projetos") ||
+            normalized.contains("ajudar no meu projeto") ||
+            normalized.contains("analisar meu projeto")
+        ) {
+            return CommandResult(
+                responseText = "Abrindo o Estúdio de Projetos da Eliza para revisar código, gerar sugestões e provisionar arquivos.",
+                action = ElizaAction.OpenProjectStudio
+            )
+        }
+
+        if (normalized.contains("vincular pasta") ||
+            normalized.contains("conectar pasta do projeto") ||
+            normalized.contains("selecionar pasta do projeto") ||
+            normalized.contains("abrir pasta do projeto")
+        ) {
+            return CommandResult(
+                responseText = "Selecione a pasta raiz do seu projeto para eu escanear e analisar.",
+                action = ElizaAction.LinkProjectFolder
+            )
+        }
+
+        if (normalized.contains("revisar codigo") ||
+            normalized.contains("revisar o codigo") ||
+            normalized.contains("revise o codigo") ||
+            normalized.contains("revisar projeto") ||
+            normalized.contains("revisar meu projeto") ||
+            normalized.contains("auditar projeto") ||
+            normalized.contains("auditar codigo") ||
+            normalized.contains("fazer code review") ||
+            normalized.contains("code review")
+        ) {
+            val focus = trimmed.substringAfter(':', "").trim().ifBlank { null }
+            return CommandResult(
+                responseText = "Iniciando revisão de código e auditoria técnica do projeto ativo.",
+                action = ElizaAction.ReviewProjectCode(focusOrSnippet = focus)
+            )
+        }
+
+        if (normalized.contains("sugestoes para o projeto") ||
+            normalized.contains("sugestoes pro projeto") ||
+            normalized.contains("sugestoes no projeto") ||
+            normalized.contains("sugestoes de melhoria") ||
+            normalized.contains("melhorar meu projeto") ||
+            normalized.contains("melhorar o projeto") ||
+            normalized.contains("melhorias para o codigo") ||
+            normalized.contains("dar sugestoes no codigo")
+        ) {
+            return CommandResult(
+                responseText = "Analisando arquitetura e gerando sugestões práticas para o seu projeto.",
+                action = ElizaAction.SuggestProjectImprovements(focus = trimmed)
+            )
+        }
+
+        Regex("(?i)^(?:provisionar|provisione|gerar\\s+estrutura|criar\\s+scaffold|criar\\s+template)\\s+(.+)$")
+            .find(trimmed)?.let { m ->
+                val target = m.groupValues[1].trim()
+                if (target.isNotBlank()) {
+                    return CommandResult(
+                        responseText = "Preparando provisionamento para \"$target\" no Estúdio de Projetos.",
+                        action = ElizaAction.ProvisionProjectArtifact(target = target)
+                    )
+                }
+            }
+
+        if (normalized.contains("provisionar projeto") ||
+            normalized == "provisionar" ||
+            normalized.contains("provisionar ambiente") ||
+            normalized.contains("provisionar infra")
+        ) {
+            return CommandResult(
+                responseText = "Abrindo a aba de provisionamento do Estúdio de Projetos.",
+                action = ElizaAction.ProvisionProjectArtifact(target = trimmed)
+            )
+        }
+
+        return null
+    }
+
+    private fun tryParseNavigationCommand(trimmed: String, normalized: String): CommandResult? {
+        val isFoot = normalized.contains("a pe") || normalized.contains("caminhando") || normalized.contains("andando")
+        val mode = if (isFoot) "foot" else "driving"
+
+        val cleanedOriginal = trimmed
+            .replace(Regex("(?i)\\b(?:a\\s+p[eé]|caminhando|andando|de\\s+carro)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        val navRegex = Regex(
+            "(?i)^(?:navegar|guiar|me\\s+guie|me\\s+guia|me\\s+leve|levar|ir|tra[cç]ar\\s+rota|criar\\s+rota|calcular\\s+rota|rota|guia|gps|como\\s+(?:eu\\s+)?(?:fa[cç]o\\s+para\\s+)?chegar)\\s+(?:a\\s+p[eé]\\s+)?(?:para|pra|pro|at[eé]|em|no|na|ao|aos|as)\\s+(?:o\\s+|a\\s+)?(.+)$"
+        )
+        navRegex.find(cleanedOriginal)?.let { match ->
+            val dest = match.groupValues[1].trim().trimEnd('.', '?', '!')
+            if (dest.isNotBlank()) {
+                return CommandResult(
+                    responseText = "Calculando rota passo a passo para \"$dest\".",
+                    action = ElizaAction.NavigateGps(destination = dest, travelMode = mode)
+                )
+            }
+        }
+        return null
+    }
+
+    private fun tryParseBrowserCommand(
+        trimmed: String,
+        normalized: String,
+        isOnline: Boolean,
+        aiEnabled: Boolean
+    ): CommandResult? {
+        // If user asks Eliza to read/explain a link or internet page in chat with AI active, let AI + InternetLookupService handle it
+        if (aiEnabled && isOnline && Regex("(?i)^(?:leia|resuma|explique|o\\s+que\\s+diz|veja\\s+o\\s+que\\s+tem)\\b").containsMatchIn(normalized)) {
+            return null
+        }
+
+        if (normalized in setOf(
+                "abrir navegador", "abrir o navegador", "mini navegador", "abrir mini navegador",
+                "navegador", "abrir internet", "abrir browser", "abrir o browser"
+            )
+        ) {
+            return CommandResult(
+                responseText = if (isOnline) {
+                    "Abrindo o mini-navegador integrado da Eliza."
+                } else {
+                    "Abrindo o mini-navegador da Eliza (sem conexão no momento)."
+                },
+                action = ElizaAction.OpenInBrowser("https://duckduckgo.com", "Abrir mini-navegador")
+            )
+        }
+
+        val browserSearchRegex = Regex(
+            "(?i)^(?:pesquisar|pesquise|buscar|busque|procurar|procure)\\s+(?:no|pelo)\\s+(?:mini\\s+)?(?:navegador|browser)\\s+(?:por\\s+|sobre\\s+)?(.+)$"
+        )
+        browserSearchRegex.find(trimmed)?.let { m ->
+            val q = m.groupValues[1].trim()
+            val encoded = URLEncoder.encode(q, StandardCharsets.UTF_8.name())
+            return CommandResult(
+                responseText = "Abrindo pesquisa por \"$q\" no mini-navegador da Eliza.",
+                action = ElizaAction.OpenInBrowser("https://duckduckgo.com/?q=$encoded", "Abrir no navegador")
+            )
+        }
+
+        val explicitSiteRegex = Regex(
+            "(?i)^(?:abrir|abra|entrar|entra|acessar|acesse|visitar|visite|ir\\s+para|abrir\\s+e\\s+ler)\\s+(?:o\\s+|no\\s+|na\\s+)?(?:site|pagina|p[aá]gina|portal|url|link)\\s+(?:do\\s+|da\\s+|de\\s+)?(.+)$"
+        )
+        explicitSiteRegex.find(trimmed)?.let { m ->
+            val rawTarget = m.groupValues[1].trim()
+            val autoRead = normalized.contains("abrir e ler")
+            val targetUrl = normalizeSiteOrSearchUrl(rawTarget)
+            return CommandResult(
+                responseText = "Abrindo \"$rawTarget\" no mini-navegador integrado.",
+                action = ElizaAction.OpenInBrowser(targetUrl, "Abrir no navegador", autoReadAfterLoad = autoRead)
+            )
+        }
+
+        val urlOrDomainRegex = Regex(
+            "(?i)(https?://[^\\s\\])>\"']+|\\b(?:[a-z0-9-]+\\.)+(?:com(?:\\.br)?|org(?:\\.br)?|net|gov(?:\\.br)?|edu(?:\\.br)?|io|dev|ai|app|br)\\b(?:/[^\\s\\])>\"']*)?)"
+        )
+        val openVerbPrefix = Regex("(?i)^(?:abrir|abra|entrar|entra|acessar|acesse|visitar|visite)\\b")
+        if (openVerbPrefix.containsMatchIn(normalized) || trimmed.startsWith("http", ignoreCase = true)) {
+            urlOrDomainRegex.find(trimmed)?.let { m ->
+                val rawUrl = m.groupValues[1].trim()
+                val resolved = if (rawUrl.startsWith("http://", ignoreCase = true) ||
+                    rawUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    rawUrl
+                } else {
+                    "https://$rawUrl"
+                }
+                return CommandResult(
+                    responseText = "Abrindo $resolved no mini-navegador da Eliza.",
+                    action = ElizaAction.OpenInBrowser(resolved, "Abrir no navegador")
+                )
+            }
+        }
+
+        return null
+    }
+
+    private fun normalizeSiteOrSearchUrl(rawTarget: String): String {
+        val clean = rawTarget.trim()
+        val domainPattern = Regex("^(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(?:[/?#].*)?$")
+        return when {
+            clean.startsWith("https://", ignoreCase = true) ||
+                clean.startsWith("http://", ignoreCase = true) -> clean
+            !clean.contains(' ') && domainPattern.matches(clean) -> "https://$clean"
+            else -> {
+                val encoded = URLEncoder.encode(clean, StandardCharsets.UTF_8.name())
+                "https://duckduckgo.com/?q=$encoded"
+            }
+        }
+    }
+
+    private fun tryParseIdentityAndCapabilitiesCommand(
+        trimmed: String,
+        normalized: String,
+        isOnline: Boolean,
+        aiEnabled: Boolean
+    ): CommandResult? {
+        // Explicit portfolio opening / reading
+        val mentionsPortfolio = normalized.contains("portfolio")
+        if (mentionsPortfolio) {
+            if (Regex("(?i)^(?:abrir|abra|ver|mostrar|mostre|acessar|acesse|entrar)\\b").containsMatchIn(normalized)) {
+                return CommandResult(
+                    responseText = "Abrindo o portfólio oficial do meu criador, ${ElizaIdentityAndCapabilities.CREATOR_NAME}, no mini-navegador.",
+                    action = ElizaAction.OpenInBrowser(
+                        url = ElizaIdentityAndCapabilities.CREATOR_PORTFOLIO_URL,
+                        label = "Portfólio de ${ElizaIdentityAndCapabilities.CREATOR_NAME}"
+                    )
+                )
+            }
+            if (aiEnabled && isOnline && Regex("(?i)\\b(?:leia|ler|resuma|resumir|o que tem|veja|projetos do|analise)\\b").containsMatchIn(normalized)) {
+                return null
+            }
+            return CommandResult(
+                responseText = ElizaIdentityAndCapabilities.buildCreatorSpeech(),
+                action = ElizaAction.OpenInBrowser(
+                    url = ElizaIdentityAndCapabilities.CREATOR_PORTFOLIO_URL,
+                    label = "Portfólio de ${ElizaIdentityAndCapabilities.CREATOR_NAME}"
+                )
+            )
+        }
+
+        // Direct creator questions
+        val isCreatorQuery = normalized.contains("quem te criou") ||
+            normalized.contains("quem criou voce") ||
+            normalized.contains("quem criou a eliza") ||
+            normalized.contains("quem e seu criador") ||
+            normalized.contains("quem e o seu criador") ||
+            normalized.contains("qual o nome do seu criador") ||
+            normalized.contains("quem desenvolveu voce") ||
+            normalized.contains("quem te desenvolveu") ||
+            normalized.contains("quem fez voce") ||
+            normalized.contains("quem programou voce")
+
+        val isAboutOrRoleQuery = normalized.contains("quem e voce") ||
+            normalized.contains("voce e o jarvis") ||
+            normalized.contains("fale sobre voce") ||
+            normalized.contains("fala sobre voce") ||
+            normalized.contains("diga sobre voce") ||
+            normalized.contains("conte sobre voce") ||
+            normalized.contains("sobre voce") ||
+            normalized.contains("se apresente") ||
+            normalized.contains("apresente-se") ||
+            normalized.contains("quais suas funcoes") ||
+            normalized.contains("quais sao suas funcoes") ||
+            normalized.contains("qual sua funcao") ||
+            normalized.contains("qual a sua funcao") ||
+            normalized.contains("o que voce faz") ||
+            normalized.contains("o que voce sabe fazer") ||
+            normalized.contains("para que voce serve") ||
+            normalized == "ajuda" ||
+            normalized == "comandos"
+
+        if (isCreatorQuery && !isAboutOrRoleQuery) {
+            return CommandResult(
+                responseText = ElizaIdentityAndCapabilities.buildCreatorSpeech()
+            )
+        }
+
+        // Open / show improvements UI
+        val isImprovementsUiQuery = normalized.contains("suas melhorias") ||
+            normalized.contains("melhorias da eliza") ||
+            normalized.contains("ver melhorias") ||
+            normalized.contains("mostrar melhorias") ||
+            normalized.contains("abrir melhorias") ||
+            normalized.contains("quais suas melhorias") ||
+            normalized.contains("quais sao suas melhorias") ||
+            normalized.contains("o que melhorou") ||
+            normalized.contains("novidades da eliza") ||
+            normalized.contains("atualizacoes da eliza") ||
+            normalized.contains("funcoes e melhorias") ||
+            normalized.contains("melhorias e funcoes")
+
+        if (isImprovementsUiQuery) {
+            val openOnCapabilities = normalized.contains("funcoes") &&
+                !normalized.startsWith("quais suas melhorias") &&
+                !normalized.startsWith("ver melhorias")
+            return CommandResult(
+                responseText = if (openOnCapabilities) {
+                    ElizaIdentityAndCapabilities.buildAllCapabilitiesAndExecutionSpeech()
+                } else {
+                    ElizaIdentityAndCapabilities.buildImprovementsSummarySpeech()
+                },
+                action = ElizaAction.OpenCapabilitiesCenter(initialTab = if (openOnCapabilities) 0 else 1)
+            )
+        }
+
+        // Open / explain ALL functions + how each one executes
+        val isAllFunctionsCatalogQuery = normalized.contains("cada funcao") ||
+            normalized.contains("todas as funcoes") ||
+            normalized.contains("central de funcoes") ||
+            normalized.contains("abrir funcoes") ||
+            normalized.contains("ver funcoes") ||
+            normalized.contains("mostrar funcoes") ||
+            normalized.contains("como voce executa suas funcoes") ||
+            normalized.contains("como executa cada funcao") ||
+            normalized.contains("como voce executa cada")
+
+        if (isAllFunctionsCatalogQuery) {
+            return CommandResult(
+                responseText = ElizaIdentityAndCapabilities.buildAllCapabilitiesAndExecutionSpeech(),
+                action = ElizaAction.OpenCapabilitiesCenter(initialTab = 0)
+            )
+        }
+
+        // Explain a specific function and how Eliza executes it
+        val isHowItExecutesQuery = normalized.contains("como voce executa") ||
+            normalized.contains("como executa") ||
+            normalized.contains("como voce faz para") ||
+            normalized.contains("como voce faz pra") ||
+            normalized.contains("como funciona a funcao") ||
+            normalized.contains("como funciona o ") ||
+            normalized.contains("como funciona a ") ||
+            normalized.contains("como funciona seu ") ||
+            normalized.contains("como funciona sua ") ||
+            normalized.contains("explique a funcao") ||
+            normalized.contains("explica a funcao") ||
+            normalized.contains("fale sobre a funcao") ||
+            normalized.contains("diga sobre a funcao") ||
+            normalized.contains("como voce consegue ")
+
+        if (isHowItExecutesQuery) {
+            ElizaIdentityAndCapabilities.findCapabilityForQuery(trimmed)?.let { matchedCapability ->
+                return CommandResult(
+                    responseText = ElizaIdentityAndCapabilities.buildCapabilityExplanationSpeech(matchedCapability)
+                )
+            }
+            if (normalized.contains("funcao") || normalized.contains("funcoes")) {
+                return CommandResult(
+                    responseText = ElizaIdentityAndCapabilities.buildAllCapabilitiesAndExecutionSpeech(),
+                    action = ElizaAction.OpenCapabilitiesCenter(initialTab = 0)
+                )
+            }
+        }
+
+        if (isAboutOrRoleQuery) {
+            return CommandResult(
+                responseText = ElizaIdentityAndCapabilities.buildAboutAndRoleSpeech(isOnline)
             )
         }
 

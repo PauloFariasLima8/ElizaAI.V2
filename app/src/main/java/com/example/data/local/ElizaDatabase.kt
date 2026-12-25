@@ -17,9 +17,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TaskEntity::class,
         HealthLogEntity::class,
         VoiceProfileEntity::class,
-        AiProviderEntity::class
+        AiProviderEntity::class,
+        ProjectWorkspaceEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class ElizaDatabase : RoomDatabase() {
@@ -32,6 +33,7 @@ abstract class ElizaDatabase : RoomDatabase() {
     abstract fun healthLogDao(): HealthLogDao
     abstract fun voiceProfileDao(): VoiceProfileDao
     abstract fun aiProviderDao(): AiProviderDao
+    abstract fun projectWorkspaceDao(): ProjectWorkspaceDao
 
     companion object {
         @Volatile
@@ -174,6 +176,29 @@ abstract class ElizaDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `project_workspaces` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `normalizedName` TEXT NOT NULL,
+                        `sourceType` TEXT NOT NULL,
+                        `treeUriString` TEXT NOT NULL,
+                        `githubRepo` TEXT NOT NULL,
+                        `detectedStack` TEXT NOT NULL,
+                        `webhookUrl` TEXT NOT NULL,
+                        `encryptedWebhookToken` TEXT NOT NULL,
+                        `lastReviewSummary` TEXT NOT NULL,
+                        `lastAuditedAt` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): ElizaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -186,7 +211,8 @@ abstract class ElizaDatabase : RoomDatabase() {
                         MIGRATION_2_3,
                         MIGRATION_3_4,
                         MIGRATION_4_5,
-                        MIGRATION_5_6
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
                     )
                     .build()
                     .also { INSTANCE = it }

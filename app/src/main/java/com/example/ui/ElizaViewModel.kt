@@ -33,10 +33,19 @@ import com.example.domain.LearnedCommandIntent
 import com.example.domain.LearnedCommandParser
 import com.example.domain.LongTermMemoryParser
 import com.example.domain.isSensitiveAction
+import com.example.data.local.ProjectWorkspaceEntity
 import com.example.files.AttachedDeviceFile
 import com.example.files.DeviceFileManager
 import com.example.files.DeviceFolderEntry
 import com.example.files.FilePayload
+import com.example.files.ProjectSourceFile
+import com.example.files.ProvisionFileSpec
+import com.example.projects.HardwareVisionHelper
+import com.example.projects.HardwareVisionReport
+import com.example.projects.ProjectAuditFinding
+import com.example.projects.ProjectWorkspaceEngine
+import com.example.projects.ProjectWorkspaceRepository
+import com.example.projects.ProvisionTemplateKind
 import com.example.security.ElizaCryptoManager
 import com.example.service.BackgroundWakeStatus
 import com.example.service.CapturedNotificationItem
@@ -50,10 +59,13 @@ import com.example.system.DeviceAppLauncher
 import com.example.system.DeviceDiagnostics
 import com.example.system.DeviceHardwareController
 import com.example.system.DeviceMessagingHelper
+import com.example.system.DeviceNavigationEngine
 import com.example.system.DeviceProductivityController
 import com.example.system.DeviceVolumeController
 import com.example.system.DeviceWeatherService
 import com.example.system.InternetLookupService
+import com.example.system.NavigationOutcome
+import com.example.system.NavigationRoutePlan
 import com.example.system.SmartHomeController
 import com.example.system.SmartHomeOutcome
 import com.example.system.WhatsAppOutcome
@@ -79,6 +91,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -86,6 +99,7 @@ import java.util.Date
 import java.util.Locale
 
 private const val TAG = "ElizaViewModel"
+private const val MAX_IN_MEMORY_CHAT_ITEMS = 60
 
 sealed interface AiRequestState {
     data object Idle : AiRequestState
@@ -103,7 +117,8 @@ data class ChatMessageItem(
     val actionLabel: String? = null,
     val attachmentName: String? = null,
     val providerLabel: String? = null,
-    val isStreaming: Boolean = false
+    val isStreaming: Boolean = false,
+    val hardwareReportId: String? = null
 )
 
 data class PendingSensitiveAuth(
@@ -113,7 +128,19 @@ data class PendingSensitiveAuth(
 
 data class CameraVisionRequest(
     val prompt: String? = null,
-    val useFrontCamera: Boolean = false
+    val useFrontCamera: Boolean = false,
+    val technicalSchematicMode: Boolean = false
+)
+
+data class AiProviderStatusBanner(
+    val message: String,
+    val isError: Boolean,
+    val isLoading: Boolean = false
+)
+
+data class BrowserModalRequest(
+    val url: String,
+    val autoReadAfterLoad: Boolean = false
 )
 
 data class VoiceEnrollmentUiState(
@@ -155,6 +182,25 @@ data class VoiceEnrollmentUiState(
     }
 }
 
+data class ProjectStudioUiState(
+    val activeWorkspace: ProjectWorkspaceEntity? = null,
+    val selectedTab: Int = 0,
+    val scannedFiles: List<ProjectSourceFile> = emptyList(),
+    val selectedFilePath: String? = null,
+    val auditFindings: List<ProjectAuditFinding> = emptyList(),
+    val isScanning: Boolean = false,
+    val isReviewing: Boolean = false,
+    val reviewOutput: String = "",
+    val reviewProviderLabel: String? = null,
+    val isProvisioning: Boolean = false,
+    val pendingProvisionSummary: String = "",
+    val pendingProvisionFiles: List<ProvisionFileSpec> = emptyList(),
+    val provisionTargetName: String = "MeuProjetoEliza",
+    val webhookStatusMessage: String? = null,
+    val statusMessage: String? = null,
+    val statusIsError: Boolean = false
+)
+
 sealed interface ElizaUiEvent {
     data class LaunchAction(val action: ElizaAction) : ElizaUiEvent
     data class ShowNotice(val message: String) : ElizaUiEvent
@@ -165,7 +211,14 @@ sealed interface ElizaUiEvent {
     data object OpenCreateFileEditor : ElizaUiEvent
     data object OpenControlCenterDialog : ElizaUiEvent
     data object OpenVoiceProfilesTab : ElizaUiEvent
-    data class RequestCameraVision(val prompt: String? = null, val useFrontCamera: Boolean = false) : ElizaUiEvent
+    data object OpenProjectStudioModal : ElizaUiEvent
+    data class OpenCapabilitiesModal(val initialTab: Int = 0) : ElizaUiEvent
+    data object OpenProjectFolderPicker : ElizaUiEvent
+    data class RequestCameraVision(
+        val prompt: String? = null,
+        val useFrontCamera: Boolean = false,
+        val technicalSchematicMode: Boolean = false
+    ) : ElizaUiEvent
     data class PromptBiometricAuth(val reason: String) : ElizaUiEvent
 }
 
@@ -176,6 +229,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
     private val learnedCommandRepository = LearnedCommandRepository(database.learnedCommandDao())
     private val longTermMemoryRepository = LongTermMemoryRepository(database.longTermMemoryDao())
     private val voiceProfileRepository = VoiceProfileRepository(database.voiceProfileDao())
+    private val projectWorkspaceRepository = ProjectWorkspaceRepository(database.projectWorkspaceDao())
     private val smartHomeController = SmartHomeController(database.smartDeviceDao())
     private val autonomousAgentDao = database.autonomousAgentDao()
     private val aiProviderDao = database.aiProviderDao()
@@ -226,14 +280,40 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
     private val _cameraVisionRequest = MutableStateFlow<CameraVisionRequest?>(null)
     val cameraVisionRequest: StateFlow<CameraVisionRequest?> = _cameraVisionRequest.asStateFlow()
 
+    private val _activeHardwareReport = MutableStateFlow<HardwareVisionReport?>(null)
+    val activeHardwareReport: StateFlow<HardwareVisionReport?> = _activeHardwareReport.asStateFlow()
+
+    private val _isAnalyzingHardware = MutableStateFlow(false)
+    val isAnalyzingHardware: StateFlow<Boolean> = _isAnalyzingHardware.asStateFlow()
+
+    private val hardwareReportsById = LinkedHashMap<String, HardwareVisionReport>()
+
     private val _voiceEnrollmentState = MutableStateFlow<VoiceEnrollmentUiState?>(null)
     val voiceEnrollmentState: StateFlow<VoiceEnrollmentUiState?> = _voiceEnrollmentState.asStateFlow()
 
     private val _recognizedSpeakerLabel = MutableStateFlow<String?>(null)
     val recognizedSpeakerLabel: StateFlow<String?> = _recognizedSpeakerLabel.asStateFlow()
 
+    private val _showProjectStudio = MutableStateFlow(false)
+    val showProjectStudio: StateFlow<Boolean> = _showProjectStudio.asStateFlow()
+
+    private val _projectStudioState = MutableStateFlow(ProjectStudioUiState())
+    val projectStudioState: StateFlow<ProjectStudioUiState> = _projectStudioState.asStateFlow()
+
     private val _isVoiceRecording = MutableStateFlow(false)
     private val _voiceRmsLevel = MutableStateFlow(0f)
+
+    private val _aiProviderStatusBanner = MutableStateFlow<AiProviderStatusBanner?>(null)
+    val aiProviderStatusBanner: StateFlow<AiProviderStatusBanner?> = _aiProviderStatusBanner.asStateFlow()
+
+    private val _browserRequest = MutableStateFlow<BrowserModalRequest?>(null)
+    val browserRequest: StateFlow<BrowserModalRequest?> = _browserRequest.asStateFlow()
+
+    private val _activeNavigationRoute = MutableStateFlow<NavigationRoutePlan?>(null)
+    val activeNavigationRoute: StateFlow<NavigationRoutePlan?> = _activeNavigationRoute.asStateFlow()
+
+    private val _showNavigationGuide = MutableStateFlow(false)
+    val showNavigationGuide: StateFlow<Boolean> = _showNavigationGuide.asStateFlow()
 
     private val _events = MutableSharedFlow<ElizaUiEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<ElizaUiEvent> = _events.asSharedFlow()
@@ -242,6 +322,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
     private var lastFailedAttachment: AttachedDeviceFile? = null
     private var pendingWhatsAppAction: ElizaAction.SendWhatsApp? = null
     private var pendingWeatherAction: Pair<String, ElizaAction.CheckWeather>? = null
+    private var pendingNavigationAction: Pair<String, ElizaAction.NavigateGps>? = null
     private var hasPromptedLocationThisSession = false
     private var awaitingEnrollmentNameFromSpeech = false
     private var awaitingOfflineSpeakerVerifyForTranscript = false
@@ -274,14 +355,29 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         onSpeechError = { errorMsg ->
             if (awaitingEnrollmentNameFromSpeech) {
                 awaitingEnrollmentNameFromSpeech = false
-                _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
-                    isListeningName = false,
-                    statusMessage = "Não ouvi seu nome ($errorMsg). Você pode falar novamente ou digitar abaixo.",
-                    statusIsError = true
-                )
+                val prefs = preferences.value
+                val canTranscribeFallback = isOnline.value &&
+                    !prefs.localPrivacyMode &&
+                    prefs.internetAccessAllowed &&
+                    prefs.aiAssistantEnabled
+                if (canTranscribeFallback && _voiceEnrollmentState.value != null) {
+                    listenNameViaCloudRecorderFallback()
+                } else {
+                    _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+                        isListeningName = false,
+                        rmsLevel = 0f,
+                        statusMessage = "Não consegui ouvir seu nome ($errorMsg). Digite seu nome abaixo e grave sua amostra de voz.",
+                        statusIsError = true
+                    )
+                }
             } else {
                 awaitingOfflineSpeakerVerifyForTranscript = false
                 _events.tryEmit(ElizaUiEvent.ShowNotice(errorMsg))
+            }
+        },
+        onListeningFinished = {
+            if (_voiceEnrollmentState.value == null && !_isVoiceRecording.value) {
+                ElizaBackgroundService.resumeMic(getApplication())
             }
         }
     )
@@ -344,8 +440,8 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            combine(isListening, isSpeaking) { listening, speaking ->
-                listening || speaking
+            combine(isListening, isSpeaking, _voiceEnrollmentState) { listening, speaking, enrollment ->
+                listening || speaking || enrollment != null
             }
                 .distinctUntilChanged()
                 .collect { foregroundAudioActive ->
@@ -355,6 +451,15 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                         ElizaBackgroundService.resumeMic(getApplication())
                     }
                 }
+        }
+
+        viewModelScope.launch {
+            voiceManager.rmsLevel.collect { srRms ->
+                val cur = _voiceEnrollmentState.value
+                if (cur != null && cur.isListeningName && !cur.isRecordingAcoustic) {
+                    _voiceEnrollmentState.value = cur.copy(rmsLevel = srRms)
+                }
+            }
         }
 
         viewModelScope.launch {
@@ -386,11 +491,13 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 val knownName = userName.value ?: longTermMemoryRepository.getUserNamePreference()
                 val personalizedPrompt = ElizaNotificationHub.buildAnnouncementPrompt(event.item, knownName)
                 if (prefs.readNotificationsAloudEnabled) {
-                    _messages.value = _messages.value + ChatMessageItem(
-                        id = "notif_${System.nanoTime()}",
-                        isUser = false,
-                        text = personalizedPrompt,
-                        source = InteractionSource.COMMAND
+                    appendMessageItem(
+                        ChatMessageItem(
+                            id = "notif_${System.nanoTime()}",
+                            isUser = false,
+                            text = personalizedPrompt,
+                            source = InteractionSource.COMMAND
+                        )
                     )
                     val bgHandlesAudio = ElizaBackgroundService.isRunning.value &&
                         !ElizaBackgroundService.isPausedForForegroundFlow.value
@@ -459,6 +566,13 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     val voiceProfiles: StateFlow<List<SpeakerVoiceProfile>> = voiceProfileRepository.profiles
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
+    val projectWorkspaces: StateFlow<List<ProjectWorkspaceEntity>> = projectWorkspaceRepository.workspaces
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000L),
@@ -564,24 +678,130 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { preferencesRepository.setPreserveMusicPlayback(enabled) }
     }
 
-    fun requestCameraVisionFlow(prompt: String? = null, useFrontCamera: Boolean = false) {
-        _events.tryEmit(ElizaUiEvent.RequestCameraVision(prompt = prompt, useFrontCamera = useFrontCamera))
+    fun requestCameraVisionFlow(
+        prompt: String? = null,
+        useFrontCamera: Boolean = false,
+        technicalSchematicMode: Boolean = false
+    ) {
+        _events.tryEmit(
+            ElizaUiEvent.RequestCameraVision(
+                prompt = prompt,
+                useFrontCamera = useFrontCamera,
+                technicalSchematicMode = technicalSchematicMode
+            )
+        )
     }
 
-    fun openCameraVision(prompt: String? = null, useFrontCamera: Boolean = false) {
-        _cameraVisionRequest.value = CameraVisionRequest(prompt = prompt, useFrontCamera = useFrontCamera)
+    fun openCameraVision(
+        prompt: String? = null,
+        useFrontCamera: Boolean = false,
+        technicalSchematicMode: Boolean = false
+    ) {
+        _cameraVisionRequest.value = CameraVisionRequest(
+            prompt = prompt,
+            useFrontCamera = useFrontCamera,
+            technicalSchematicMode = technicalSchematicMode
+        )
     }
 
     fun dismissCameraVision() {
         _cameraVisionRequest.value = null
     }
 
-    fun analyzeCapturedCameraBitmap(bitmap: Bitmap, customPrompt: String?) {
+    fun openHardwareReportById(id: String) {
+        val report = hardwareReportsById[id]
+        if (report != null) {
+            _activeHardwareReport.value = report
+        } else {
+            _events.tryEmit(ElizaUiEvent.ShowNotice("Este relatório técnico não está mais em memória. Tire uma nova foto para reanalisar."))
+        }
+    }
+
+    fun dismissHardwareReport() {
+        _activeHardwareReport.value = null
+    }
+
+    fun saveHardwareReportMarkdown(report: HardwareVisionReport) {
+        val fileName = HardwareVisionHelper.buildSafeMarkdownFileName(report.title)
+        val markdown = HardwareVisionHelper.buildMarkdownExport(report)
+        viewModelScope.launch {
+            val result = fileManager.createTextFile(fileName, markdown)
+            result.onSuccess { created ->
+                _events.tryEmit(
+                    ElizaUiEvent.ShowNotice("Esquemático salvo em ${created.locationDescription}/${created.displayName}")
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    ElizaUiEvent.ShowNotice(err.localizedMessage ?: "Não foi possível salvar o arquivo Markdown.")
+                )
+            }
+        }
+    }
+
+    fun sendHardwareReportToChat(report: HardwareVisionReport) {
+        val summary = HardwareVisionHelper.buildCompactChatSummary(report)
+        appendMessageItem(
+            ChatMessageItem(
+                id = "hw_share_${System.nanoTime()}",
+                isUser = false,
+                text = summary,
+                source = InteractionSource.AI,
+                providerLabel = "Raio-X Técnico",
+                hardwareReportId = report.id
+            )
+        )
+        _activeHardwareReport.value = null
+        _events.tryEmit(ElizaUiEvent.ShowNotice("Relatório enviado ao chat."))
+    }
+
+    fun provisionFromHardwareReport(report: HardwareVisionReport) {
+        val safeTargetName = report.title
+            .replace(Regex("[^A-Za-z0-9]+"), "")
+            .take(24)
+            .ifBlank { "ProjetoHardware" }
+        val componentNames = report.components.take(6).joinToString(", ") { it.name }
+        val goal = buildString {
+            append("Crie um projeto inicial completo e bem documentado para trabalhar com ${report.title}.")
+            if (componentNames.isNotBlank()) {
+                append(" Considere estes componentes detectados: $componentNames.")
+            }
+            if (report.wiringConnections.isNotEmpty()) {
+                val pins = report.wiringConnections.take(5).joinToString("; ") { "${it.pinOrPort} -> ${it.connectTo}" }
+                append(" Inclua instruções e constantes para esta pinagem: $pins.")
+            }
+            append(" Inclua código de teste inicial (Python/C++/Arduino conforme o hardware), arquivo README.md e checklist de segurança elétrica.")
+        }
+        _activeHardwareReport.value = null
+        _projectStudioState.update {
+            it.copy(
+                selectedTab = 2,
+                provisionTargetName = safeTargetName,
+                statusMessage = null,
+                statusIsError = false
+            )
+        }
+        _showProjectStudio.value = true
+        _events.tryEmit(ElizaUiEvent.OpenProjectStudioModal)
+        previewAiProvision(goal = goal, targetNameInput = safeTargetName)
+    }
+
+    fun analyzeCapturedCameraBitmap(
+        bitmap: Bitmap,
+        customPrompt: String?,
+        technicalSchematicMode: Boolean = false
+    ) {
         _cameraVisionRequest.value = null
+        val shouldRunTechnical = technicalSchematicMode ||
+            (!customPrompt.isNullOrBlank() && HardwareVisionHelper.isHardwareOrProjectAnalysisQuery(customPrompt))
+        if (shouldRunTechnical) {
+            analyzeHardwareImageForProject(bitmap, customPrompt)
+            return
+        }
+        val boundedBitmap = scaleBitmapToMaxDimension(bitmap, 1024)
         val timestampLabel = SimpleDateFormat("HH:mm:ss", Locale.forLanguageTag("pt-BR")).format(Date())
         val estimatedSize = runCatching {
             val baos = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+            boundedBitmap.compress(Bitmap.CompressFormat.JPEG, 78, baos)
             baos.size().toLong()
         }.getOrDefault(0L)
 
@@ -590,7 +810,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
             displayName = "Câmera Eliza ($timestampLabel)",
             mimeType = "image/jpeg",
             sizeBytes = estimatedSize,
-            payload = FilePayload.ImageBitmap(bitmap)
+            payload = FilePayload.ImageBitmap(boundedBitmap)
         )
         val promptToSend = if (customPrompt.isNullOrBlank()) {
             "Identifique e analise o objeto ou cena mostrada nesta foto da câmera: informe o que é, principais características, função e detalhes úteis em português do Brasil."
@@ -603,6 +823,167 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
             overrideAttachment = capturedAttachment,
             allowLearnedLookup = false
         )
+    }
+
+    private fun analyzeHardwareImageForProject(
+        sourceBitmap: Bitmap,
+        customFocus: String?,
+        appendUserBubble: Boolean = true
+    ) {
+        val currentPrefs = preferences.value
+        val canUseCloudAi = isOnline.value &&
+            !currentPrefs.localPrivacyMode &&
+            currentPrefs.internetAccessAllowed &&
+            currentPrefs.aiAssistantEnabled
+
+        if (!canUseCloudAi) {
+            val reason = when {
+                currentPrefs.localPrivacyMode -> "Modo Privacidade Local ativo"
+                !isOnline.value -> "Sem conexão com a internet"
+                else -> "IA em nuvem desativada"
+            }
+            appendAndSaveLocalReply(
+                userPrompt = customFocus?.takeIf { it.isNotBlank() } ?: "Raio-X técnico de imagem",
+                replyText = "($reason) Para analisar componentes, pinagem e gerar o esquemático de placas e objetos pela foto, conecte-se à internet com a IA ativada e o Modo Privacidade Local desligado.",
+                autoSpeak = currentPrefs.autoSpeakEnabled
+            )
+            return
+        }
+
+        if (_isAnalyzingHardware.value || _aiState.value is AiRequestState.Loading || _aiState.value is AiRequestState.Streaming) {
+            _events.tryEmit(ElizaUiEvent.ShowNotice("Aguarde a análise anterior terminar."))
+            return
+        }
+
+        val timestampLabel = SimpleDateFormat("HH:mm:ss", Locale.forLanguageTag("pt-BR")).format(Date())
+        val analysisBitmap = scaleBitmapToMaxDimension(sourceBitmap, 1024)
+        val thumbnailBitmap = runCatching {
+            val longest = maxOf(analysisBitmap.width, analysisBitmap.height)
+            if (longest <= 420) {
+                analysisBitmap.copy(analysisBitmap.config ?: Bitmap.Config.ARGB_8888, false)
+            } else {
+                val scale = 420f / longest.toFloat()
+                val tw = (analysisBitmap.width * scale).toInt().coerceAtLeast(1)
+                val th = (analysisBitmap.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(analysisBitmap, tw, th, true)
+            }
+        }.getOrNull()
+
+        if (appendUserBubble) {
+            appendMessageItem(
+                ChatMessageItem(
+                    id = "user_hw_${System.nanoTime()}",
+                    isUser = true,
+                    text = customFocus?.takeIf { it.isNotBlank() }
+                        ?: "Analisar componentes, funcionamento e esquemático desta imagem.",
+                    attachmentName = "Raio-X Técnico ($timestampLabel)"
+                )
+            )
+        }
+
+        val loadingId = "hw_loading_${System.nanoTime()}"
+        appendMessageItem(
+            ChatMessageItem(
+                id = loadingId,
+                isUser = false,
+                text = "Analisando componentes, pinagem e gerando esquemático em blocos…",
+                source = InteractionSource.AI,
+                providerLabel = "Raio-X Técnico",
+                isStreaming = true
+            )
+        )
+
+        viewModelScope.launch {
+            _isAnalyzingHardware.value = true
+            _aiState.value = AiRequestState.Loading
+            try {
+                val rawReport = aiService.analyzeProjectHardwareImage(
+                    bitmap = analysisBitmap,
+                    customFocus = customFocus
+                )
+                val report = rawReport.copy(
+                    previewThumbnail = thumbnailBitmap,
+                    rawUserPrompt = customFocus
+                )
+                cacheHardwareReport(report)
+                val compactSummary = HardwareVisionHelper.buildCompactChatSummary(report)
+                _messages.value = _messages.value.map { item ->
+                    if (item.id == loadingId) {
+                        item.copy(
+                            text = compactSummary,
+                            isStreaming = false,
+                            hardwareReportId = report.id
+                        )
+                    } else {
+                        item
+                    }
+                }
+                _activeHardwareReport.value = report
+                _aiState.value = AiRequestState.Idle
+
+                interactionRepository.saveInteraction(
+                    InteractionEntity(
+                        userMessage = customFocus?.takeIf { it.isNotBlank() } ?: "Raio-X Técnico ($timestampLabel)",
+                        assistantResponse = compactSummary,
+                        source = InteractionSource.AI.name
+                    )
+                )
+                if (preferences.value.autoSpeakEnabled) {
+                    voiceManager.speak(HardwareVisionHelper.buildSpokenSummary(report))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (te: TimeoutCancellationException) {
+                val msg = "A análise técnica demorou mais do que o esperado. Tente novamente com uma foto mais nítida ou conexão mais estável."
+                replaceLoadingWithError(loadingId, msg)
+                _aiState.value = AiRequestState.Error(msg)
+            } catch (e: Exception) {
+                Log.e(TAG, "Hardware vision analysis failed", e)
+                val msg = "Não foi possível concluir o Raio-X técnico da imagem: ${e.localizedMessage ?: "erro de IA"}."
+                replaceLoadingWithError(loadingId, msg)
+                _aiState.value = AiRequestState.Error(msg)
+            } finally {
+                _isAnalyzingHardware.value = false
+            }
+        }
+    }
+
+    private fun cacheHardwareReport(report: HardwareVisionReport) {
+        hardwareReportsById[report.id] = report
+        while (hardwareReportsById.size > 6) {
+            val oldestKey = hardwareReportsById.entries.firstOrNull()?.key ?: break
+            val removed = hardwareReportsById.remove(oldestKey)
+            removed?.previewThumbnail?.let { thumb ->
+                if (!thumb.isRecycled) thumb.recycle()
+            }
+        }
+    }
+
+    private fun replaceLoadingWithError(loadingId: String, errorText: String) {
+        _messages.value = _messages.value.map { item ->
+            if (item.id == loadingId) {
+                item.copy(
+                    text = errorText,
+                    isStreaming = false
+                )
+            } else {
+                item
+            }
+        }
+    }
+
+    private fun scaleBitmapToMaxDimension(source: Bitmap, maxDim: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w <= maxDim && h <= maxDim) return source
+        val scale = if (w >= h) maxDim.toFloat() / w.toFloat() else maxDim.toFloat() / h.toFloat()
+        val targetW = (w * scale).toInt().coerceAtLeast(1)
+        val targetH = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(source, targetW, targetH, true)
+        if (scaled !== source && !source.isRecycled) {
+            source.recycle()
+        }
+        return scaled
     }
 
     fun readLatestPendingNotification() {
@@ -760,6 +1141,10 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearAiProviderBanner() {
+        _aiProviderStatusBanner.value = null
+    }
+
     fun addAiProvider(
         displayName: String,
         providerType: String,
@@ -773,13 +1158,18 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         val cleanModel = modelId.trim()
         val cleanKey = apiKey.trim()
         if (cleanName.isEmpty() || cleanModel.isEmpty() || cleanKey.isEmpty()) {
-            _events.tryEmit(ElizaUiEvent.ShowNotice("Preencha nome, modelo e chave da API."))
+            val msg = "Preencha nome, modelo e chave da API."
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(msg, isError = true)
+            _events.tryEmit(ElizaUiEvent.ShowNotice(msg))
             return
         }
         val validUrl = ExternalAiUrlValidator.validateHttpsEndpoint(baseUrl).getOrElse { err ->
-            _events.tryEmit(ElizaUiEvent.ShowNotice(err.message ?: "URL da API inválida."))
+            val msg = err.message ?: "URL da API inválida."
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(msg, isError = true)
+            _events.tryEmit(ElizaUiEvent.ShowNotice(msg))
             return
         }
+        _aiProviderStatusBanner.value = AiProviderStatusBanner("Salvando \"$cleanName\"…", isError = false, isLoading = true)
         viewModelScope.launch {
             val isFirstProvider = aiProviderDao.getAllOnce().isEmpty()
             val encryptedKey = ElizaCryptoManager.encrypt(cleanKey)
@@ -799,53 +1189,68 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                     isDefault = setAsDefault
                 )
             )
-            if (isFirstProvider && preferences.value.aiOrchestrationMode == AiOrchestrationModes.ELIZA_AUTO) {
+            val msg = if (isFirstProvider && preferences.value.aiOrchestrationMode == AiOrchestrationModes.ELIZA_AUTO) {
                 preferencesRepository.setAiOrchestrationMode(AiOrchestrationModes.COLLABORATIVE)
-                _events.tryEmit(
-                    ElizaUiEvent.ShowNotice(
-                        "API \"$cleanName\" salva e modo Equipe ativado no orquestrador."
-                    )
-                )
+                "API \"$cleanName\" salva e modo Equipe ativado no orquestrador."
             } else {
-                _events.tryEmit(
-                    ElizaUiEvent.ShowNotice("API \"$cleanName\" salva e criptografada no orquestrador.")
-                )
+                "API \"$cleanName\" salva e criptografada no orquestrador. Toque em Testar (▶) para validar."
             }
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(msg, isError = false)
+            _events.tryEmit(ElizaUiEvent.ShowNotice(msg))
         }
     }
 
     fun toggleAiProvider(provider: AiProviderEntity) {
         viewModelScope.launch {
-            aiProviderDao.setEnabled(provider.id, !provider.enabled)
+            val next = !provider.enabled
+            aiProviderDao.setEnabled(provider.id, next)
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(
+                "${provider.displayName} ${if (next) "ativada" else "pausada"} no orquestrador.",
+                isError = false
+            )
         }
     }
 
     fun setDefaultAiProvider(id: Long) {
         viewModelScope.launch {
             aiProviderDao.setAsDefault(id)
-            _events.tryEmit(ElizaUiEvent.ShowNotice("IA principal do orquestrador atualizada."))
+            val msg = "IA principal do orquestrador atualizada."
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(msg, isError = false)
+            _events.tryEmit(ElizaUiEvent.ShowNotice(msg))
         }
     }
 
     fun testAiProvider(provider: AiProviderEntity) {
         if (!isOnline.value || preferences.value.localPrivacyMode) {
-            _events.tryEmit(ElizaUiEvent.ShowNotice("Conecte-se à internet e desative a Privacidade Local para testar a API."))
+            val msg = "Conecte-se à internet e desative a Privacidade Local para testar a API."
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(msg, isError = true)
+            _events.tryEmit(ElizaUiEvent.ShowNotice(msg))
             return
         }
         viewModelScope.launch {
-            _events.tryEmit(ElizaUiEvent.ShowNotice("Testando conexão com ${provider.displayName}…"))
+            val testingMsg = "Testando conexão com ${provider.displayName} (${provider.modelId})…"
+            _aiProviderStatusBanner.value = AiProviderStatusBanner(testingMsg, isError = false, isLoading = true)
+            _events.tryEmit(ElizaUiEvent.ShowNotice(testingMsg))
             val res = externalAiClient.testConnection(provider)
-            val notice = res.fold(
-                onSuccess = { reply -> "${provider.displayName} respondeu: ${reply.take(80)}" },
-                onFailure = { err -> "Falha em ${provider.displayName}: ${err.message ?: "verifique chave e endpoint"}" }
+            res.fold(
+                onSuccess = { reply ->
+                    val okMsg = "${provider.displayName} conectada: ${reply.take(90)}"
+                    _aiProviderStatusBanner.value = AiProviderStatusBanner(okMsg, isError = false)
+                    _events.tryEmit(ElizaUiEvent.ShowNotice(okMsg))
+                },
+                onFailure = { err ->
+                    val errMsg = "Falha em ${provider.displayName}: ${err.message ?: "verifique chave, modelo e URL"}"
+                    _aiProviderStatusBanner.value = AiProviderStatusBanner(errMsg, isError = true)
+                    _events.tryEmit(ElizaUiEvent.ShowNotice(errMsg))
+                }
             )
-            _events.tryEmit(ElizaUiEvent.ShowNotice(notice))
         }
     }
 
     fun deleteAiProvider(id: Long) {
         viewModelScope.launch {
             aiProviderDao.deleteById(id)
+            _aiProviderStatusBanner.value = AiProviderStatusBanner("Provedor removido do orquestrador.", isError = false)
         }
     }
 
@@ -923,8 +1328,31 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         if (!hasMicPermission) return
         viewModelScope.launch {
             val prefs = preferencesRepository.preferences.first()
-            if (prefs.backgroundListeningEnabled && !ElizaBackgroundService.isRunning.value) {
+            if (!prefs.backgroundListeningEnabled) return@launch
+            if (!ElizaBackgroundService.isRunning.value) {
                 ElizaBackgroundService.start(getApplication())
+            } else if (!isListening.value && !isSpeaking.value && _voiceEnrollmentState.value == null) {
+                ElizaBackgroundService.resumeMic(getApplication())
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        val foregroundAudioActive = isListening.value || isSpeaking.value || _voiceEnrollmentState.value != null
+        if (foregroundAudioActive) return
+        if (ElizaBackgroundService.isRunning.value) {
+            ElizaBackgroundService.resumeMic(getApplication())
+        } else {
+            viewModelScope.launch {
+                val prefs = preferencesRepository.preferences.first()
+                val hasMic = android.content.pm.PackageManager.PERMISSION_GRANTED ==
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        getApplication(),
+                        android.Manifest.permission.RECORD_AUDIO
+                    )
+                if (prefs.backgroundListeningEnabled && hasMic) {
+                    ElizaBackgroundService.start(getApplication())
+                }
             }
         }
     }
@@ -938,28 +1366,38 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVoiceListening() {
-        ElizaBackgroundService.pauseMic(getApplication())
         val currentPrefs = preferences.value
         val onlineNow = isOnline.value
         val canUseNetwork = onlineNow && !currentPrefs.localPrivacyMode && currentPrefs.internetAccessAllowed
         val canTranscribeCloud = canUseNetwork && currentPrefs.aiAssistantEnabled
 
         viewModelScope.launch {
+            ElizaBackgroundService.pauseMicAndAwaitRelease(getApplication())
             val candidates = voiceProfileRepository.getEnrolledCandidates()
-            if (currentPrefs.voiceSpeakerLockEnabled && candidates.isNotEmpty() && canTranscribeCloud) {
-                startAcousticVerifiedVoiceCapture(candidates, currentPrefs)
+            val shouldPreserveActiveMedia = currentPrefs.preserveMusicPlaybackEnabled &&
+                MusicPlaybackPreserver.isMusicPlaying(getApplication())
+            val enforceSpeakerMatch = currentPrefs.voiceSpeakerLockEnabled && candidates.isNotEmpty()
+            if (canTranscribeCloud && (enforceSpeakerMatch || shouldPreserveActiveMedia)) {
+                startAcousticVerifiedVoiceCapture(
+                    candidates = candidates,
+                    prefs = currentPrefs,
+                    enforceSpeakerMatch = enforceSpeakerMatch
+                )
             } else {
-                awaitingOfflineSpeakerVerifyForTranscript =
-                    currentPrefs.voiceSpeakerLockEnabled && candidates.isNotEmpty()
+                awaitingOfflineSpeakerVerifyForTranscript = enforceSpeakerMatch
                 val preferOffline = !onlineNow || currentPrefs.localPrivacyMode
-                voiceManager.startListening(preferOffline = preferOffline)
+                voiceManager.startListening(
+                    preferOffline = preferOffline,
+                    allowOnlineFallback = canUseNetwork
+                )
             }
         }
     }
 
     private fun startAcousticVerifiedVoiceCapture(
         candidates: List<com.example.voice.EnrolledVoiceCandidate>,
-        prefs: com.example.data.preferences.UserPreferences
+        prefs: com.example.data.preferences.UserPreferences,
+        enforceSpeakerMatch: Boolean = true
     ) {
         voiceCaptureJob?.cancel()
         voiceManager.stopListening()
@@ -979,6 +1417,33 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (recorded == null || !recorded.hadClearSpeech) {
                     _events.tryEmit(ElizaUiEvent.ShowNotice("Não ouvi voz clara suficiente. Tente novamente."))
+                    return@launch
+                }
+
+                if (!enforceSpeakerMatch) {
+                    _aiState.value = AiRequestState.Loading
+                    val transcript = try {
+                        aiService.transcribeVoiceWav(recorded.wavBytes)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Cloud transcription failed while preserving active media", e)
+                        ""
+                    } finally {
+                        _aiState.value = AiRequestState.Idle
+                    }
+
+                    if (transcript.isBlank()) {
+                        _events.tryEmit(
+                            ElizaUiEvent.ShowNotice("Não consegui entender o comando de voz. Tente novamente.")
+                        )
+                        return@launch
+                    }
+
+                    submitUserMessage(
+                        rawText = transcript,
+                        isAuthorizedOwnerOrUi = true
+                    )
                     return@launch
                 }
 
@@ -1007,6 +1472,21 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
 
                         voiceProfileRepository.markVerified(match.candidate.id)
                         _recognizedSpeakerLabel.value = match.candidate.profileName
+                        if (match.candidate.isOwner && match.confidence >= 0.80f) {
+                            SpeakerRecognitionEngine.extractVoiceprint(recorded.samples)?.let { samplePrint ->
+                                val refined = SpeakerRecognitionEngine.mergeEmbeddings(
+                                    match.candidate.embedding,
+                                    3,
+                                    samplePrint.embedding
+                                )
+                                voiceProfileRepository.enrollOrUpdateVoice(
+                                    profileName = match.candidate.profileName,
+                                    isOwner = true,
+                                    isAllowed = true,
+                                    embedding = refined
+                                )
+                            }
+                        }
                         _aiState.value = AiRequestState.Loading
                         val transcript = try {
                             aiService.transcribeVoiceWav(recorded.wavBytes)
@@ -1037,6 +1517,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _isVoiceRecording.value = false
                 _voiceRmsLevel.value = 0f
+                ElizaBackgroundService.resumeMic(getApplication())
             }
         }
     }
@@ -1051,17 +1532,17 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val ownerName = candidates.firstOrNull { it.isOwner }?.profileName ?: userName.value
-            _events.tryEmit(ElizaUiEvent.ShowNotice("Confirmando sua voz… diga \"confirmar\" rapidamente."))
+            _events.tryEmit(ElizaUiEvent.ShowNotice("Confirmando sua voz… diga \"sou eu, pode continuar\"."))
             if (prefs.autoSpeakEnabled) {
-                voiceManager.speak("Confirmando sua voz, diga confirmar.")
-                kotlinx.coroutines.delay(1_850L)
+                voiceManager.speak("Confirmando sua voz, diga: sou eu, pode continuar.")
+                kotlinx.coroutines.delay(2_100L)
             }
             _isVoiceRecording.value = true
             try {
                 val recorded = speakerVoiceRecorder.recordUtterance(
-                    maxDurationMs = 3_400L,
-                    minSpeechBeforeAutoStopMs = 500L,
-                    silenceAutoStopMs = 850L,
+                    maxDurationMs = 3_800L,
+                    minSpeechBeforeAutoStopMs = 550L,
+                    silenceAutoStopMs = 900L,
                     preserveMusicPlayback = prefs.preserveMusicPlaybackEnabled
                 ) { rms ->
                     _voiceRmsLevel.value = rms
@@ -1089,14 +1570,21 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    else -> {
-                        val blockedMsg = "Voz não reconhecida. Apenas ${ownerName ?: "o proprietário"} ou pessoas autorizadas podem executar comandos."
+                    is SpeakerMatchResult.Unknown -> {
+                        val pct = (match.bestConfidence * 100).toInt()
+                        val blockedMsg = "Voz não reconhecida ($pct% de similaridade). Apenas ${ownerName ?: "o proprietário"} ou pessoas autorizadas podem executar comandos."
+                        appendAndSaveLocalReply(transcript, blockedMsg, prefs.autoSpeakEnabled)
+                    }
+
+                    is SpeakerMatchResult.AudioTooQuiet -> {
+                        val blockedMsg = "Áudio muito baixo para confirmar sua voz. Aproxime-se do microfone e tente novamente."
                         appendAndSaveLocalReply(transcript, blockedMsg, prefs.autoSpeakEnabled)
                     }
                 }
             } finally {
                 _isVoiceRecording.value = false
                 _voiceRmsLevel.value = 0f
+                ElizaBackgroundService.resumeMic(getApplication())
             }
         }
     }
@@ -1109,6 +1597,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         voiceManager.stopListening()
         _isVoiceRecording.value = false
         _voiceRmsLevel.value = 0f
+        ElizaBackgroundService.resumeMic(getApplication())
     }
 
     fun openVoiceEnrollment(isOwner: Boolean = true) {
@@ -1135,6 +1624,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         _isVoiceRecording.value = false
         _voiceRmsLevel.value = 0f
         _voiceEnrollmentState.value = null
+        ElizaBackgroundService.resumeMic(getApplication())
     }
 
     fun setEnrollmentRoleIsOwner(isOwner: Boolean) {
@@ -1168,62 +1658,194 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun listenNameForVoiceEnrollment() {
         if (_voiceEnrollmentState.value == null) return
-        ElizaBackgroundService.pauseMic(getApplication())
         voiceCaptureJob?.cancel()
         speakerVoiceRecorder.cancelCurrentRecording()
+        voiceManager.stopListening()
         awaitingEnrollmentNameFromSpeech = true
         _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
             isListeningName = true,
             isRecordingAcoustic = false,
+            rmsLevel = 0f,
             statusMessage = "Diga seu nome (ex: \"Meu nome é Paulo\").",
             statusIsError = false
         )
         val prefs = preferences.value
-        val preferOffline = !isOnline.value || prefs.localPrivacyMode
-        voiceManager.startListening(preferOffline = preferOffline)
+        val onlineNow = isOnline.value
+        val canTranscribeFallback = onlineNow &&
+            !prefs.localPrivacyMode &&
+            prefs.internetAccessAllowed &&
+            prefs.aiAssistantEnabled
+
+        voiceCaptureJob = viewModelScope.launch {
+            ElizaBackgroundService.pauseMicAndAwaitRelease(getApplication())
+            if (_voiceEnrollmentState.value == null || !awaitingEnrollmentNameFromSpeech) return@launch
+            if (!voiceManager.isSpeechRecognitionAvailable) {
+                awaitingEnrollmentNameFromSpeech = false
+                if (canTranscribeFallback) {
+                    listenNameViaCloudRecorderFallback()
+                } else {
+                    _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+                        isListeningName = false,
+                        rmsLevel = 0f,
+                        statusMessage = "Reconhecimento de fala indisponível no aparelho. Digite seu nome abaixo e grave sua amostra de voz.",
+                        statusIsError = true
+                    )
+                }
+                return@launch
+            }
+            val preferOffline = !onlineNow || prefs.localPrivacyMode
+            voiceManager.startListening(
+                preferOffline = preferOffline,
+                allowOnlineFallback = onlineNow && !prefs.localPrivacyMode && prefs.internetAccessAllowed
+            )
+        }
+    }
+
+    private fun listenNameViaCloudRecorderFallback() {
+        if (_voiceEnrollmentState.value == null) return
+        voiceCaptureJob?.cancel()
+        voiceCaptureJob = viewModelScope.launch {
+            _isVoiceRecording.value = true
+            _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+                isListeningName = true,
+                isRecordingAcoustic = false,
+                rmsLevel = 0f,
+                statusMessage = "Capturando sua voz diretamente… diga: \"Meu nome é Paulo\".",
+                statusIsError = false
+            )
+            try {
+                ElizaBackgroundService.pauseMicAndAwaitRelease(getApplication())
+                val prefs = preferences.value
+                val recorded = speakerVoiceRecorder.recordUtterance(
+                    maxDurationMs = 4_500L,
+                    minSpeechBeforeAutoStopMs = 700L,
+                    silenceAutoStopMs = 1_000L,
+                    preserveMusicPlayback = prefs.preserveMusicPlaybackEnabled
+                ) { rms ->
+                    _voiceRmsLevel.value = rms
+                    _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(rmsLevel = rms)
+                }
+                if (recorded == null) {
+                    _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+                        isListeningName = false,
+                        rmsLevel = 0f,
+                        statusMessage = "Não consegui acessar o microfone. Digite seu nome abaixo e grave a amostra de voz.",
+                        statusIsError = true
+                    )
+                    return@launch
+                }
+
+                val extractedVoice = SpeakerRecognitionEngine.extractVoiceprint(recorded.samples)
+                val transcript = try {
+                    aiService.transcribeVoiceWav(recorded.wavBytes)
+                } catch (_: Exception) {
+                    ""
+                }
+
+                val spokenName = if (transcript.isNotBlank()) {
+                    SpeakerRecognitionEngine.extractSpokenName(transcript).ifBlank { transcript.trim() }
+                } else {
+                    ""
+                }
+
+                val currentState = _voiceEnrollmentState.value ?: return@launch
+                val validVoiceprint = extractedVoice?.takeIf { it.quality.isSufficientForEnrollment }
+                val mergedEmbedding = if (validVoiceprint != null) {
+                    val prev = currentState.capturedEmbedding
+                    if (prev != null) {
+                        SpeakerRecognitionEngine.mergeEmbeddings(prev, 1, validVoiceprint.embedding)
+                    } else {
+                        validVoiceprint.embedding
+                    }
+                } else {
+                    currentState.capturedEmbedding
+                }
+
+                if (spokenName.isNotBlank()) {
+                    val msg = if (validVoiceprint != null && currentState.capturedEmbedding == null) {
+                        "Nome \"$spokenName\" e amostra inicial de voz capturados! Toque em Salvar ou reforce sua voz abaixo."
+                    } else {
+                        "Nome \"$spokenName\" reconhecido! Agora grave sua assinatura acústica abaixo."
+                    }
+                    _voiceEnrollmentState.value = currentState.copy(
+                        personName = spokenName,
+                        isListeningName = false,
+                        rmsLevel = 0f,
+                        capturedEmbedding = mergedEmbedding,
+                        statusMessage = msg,
+                        statusIsError = false
+                    )
+                } else {
+                    _voiceEnrollmentState.value = currentState.copy(
+                        isListeningName = false,
+                        rmsLevel = 0f,
+                        capturedEmbedding = mergedEmbedding,
+                        statusMessage = if (validVoiceprint != null) {
+                            "Amostra de voz capturada, mas não entendi o nome. Digite seu nome acima e toque em Salvar."
+                        } else {
+                            "Não entendi o nome falado. Digite seu nome abaixo e toque em Gravar amostra de voz."
+                        },
+                        statusIsError = validVoiceprint == null
+                    )
+                }
+            } finally {
+                _isVoiceRecording.value = false
+                _voiceRmsLevel.value = 0f
+            }
+        }
     }
 
     fun recordAcousticSampleForEnrollment() {
         val current = _voiceEnrollmentState.value ?: return
         if (current.isRecordingAcoustic) return
-        ElizaBackgroundService.pauseMic(getApplication())
         voiceManager.stopListening()
         awaitingEnrollmentNameFromSpeech = false
         voiceCaptureJob?.cancel()
         voiceCaptureJob = viewModelScope.launch {
             _isVoiceRecording.value = true
             _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+                isListeningName = false,
                 isRecordingAcoustic = true,
                 rmsLevel = 0f,
                 statusMessage = "Gravando sua voz… fale em tom natural por cerca de 3 segundos.",
                 statusIsError = false
             )
             try {
+                ElizaBackgroundService.pauseMicAndAwaitRelease(getApplication())
                 val prefs = preferences.value
                 val recorded = speakerVoiceRecorder.recordUtterance(
-                    maxDurationMs = 4_800L,
-                    minSpeechBeforeAutoStopMs = 1_100L,
+                    maxDurationMs = 5_000L,
+                    minSpeechBeforeAutoStopMs = 950L,
                     silenceAutoStopMs = 1_050L,
                     preserveMusicPlayback = prefs.preserveMusicPlaybackEnabled
                 ) { rms ->
                     _voiceRmsLevel.value = rms
                     _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(rmsLevel = rms)
                 }
-                if (recorded == null || !recorded.hadClearSpeech) {
+                if (recorded == null) {
                     _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
                         isRecordingAcoustic = false,
                         rmsLevel = 0f,
-                        statusMessage = "Amostra muito baixa ou silenciosa. Aproxime-se do microfone e fale uma frase completa.",
+                        statusMessage = "Não foi possível abrir o microfone. Verifique a permissão de áudio e tente novamente.",
                         statusIsError = true
                     )
                     return@launch
                 }
                 val extracted = SpeakerRecognitionEngine.extractVoiceprint(recorded.samples)
-                if (extracted == null || !extracted.quality.isSufficientForEnrollment) {
+                if (extracted == null) {
                     _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
                         isRecordingAcoustic = false,
                         rmsLevel = 0f,
-                        statusMessage = "Fale um pouco mais (pelo menos 1,5s de voz clara) para criar a assinatura acústica.",
+                        statusMessage = "Áudio muito baixo ou mudo. Fale mais perto do microfone em tom natural.",
+                        statusIsError = true
+                    )
+                    return@launch
+                }
+                if (!extracted.quality.isSufficientForEnrollment) {
+                    _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+                        isRecordingAcoustic = false,
+                        rmsLevel = 0f,
+                        statusMessage = "Captei apenas ${extracted.quality.durationMs}ms de fala. Fale uma frase completa (cerca de 2 segundos).",
                         statusIsError = true
                     )
                     return@launch
@@ -1254,7 +1876,13 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelActiveVoiceRecording() {
+        awaitingEnrollmentNameFromSpeech = false
+        voiceManager.stopListening()
         speakerVoiceRecorder.cancelCurrentRecording()
+        _voiceEnrollmentState.value = _voiceEnrollmentState.value?.copy(
+            isListeningName = false,
+            rmsLevel = 0f
+        )
     }
 
     fun saveVoiceEnrollment() {
@@ -1284,6 +1912,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
             }
             appendAndSaveLocalReply("Cadastrar voz de $cleanName", confirmation, preferences.value.autoSpeakEnabled)
             _events.tryEmit(ElizaUiEvent.ShowNotice("Perfil de voz \"$cleanName\" salvo."))
+            ElizaBackgroundService.resumeMic(getApplication())
         }
     }
 
@@ -1328,7 +1957,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 return@launch
             }
-            ElizaBackgroundService.pauseMic(getApplication())
+            ElizaBackgroundService.pauseMicAndAwaitRelease(getApplication())
             _isVoiceRecording.value = true
             _events.tryEmit(ElizaUiEvent.ShowNotice("Fale uma frase curta para identificar quem está falando…"))
             try {
@@ -1376,6 +2005,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _isVoiceRecording.value = false
                 _voiceRmsLevel.value = 0f
+                ElizaBackgroundService.resumeMic(getApplication())
             }
         }
     }
@@ -1461,12 +2091,14 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             _aiState.value = AiRequestState.Loading
-            _messages.value = _messages.value + ChatMessageItem(
-                id = loadingId,
-                isUser = false,
-                text = "",
-                source = InteractionSource.COMMAND,
-                isStreaming = true
+            appendMessageItem(
+                ChatMessageItem(
+                    id = loadingId,
+                    isUser = false,
+                    text = "",
+                    source = InteractionSource.COMMAND,
+                    isStreaming = true
+                )
             )
 
             try {
@@ -1588,11 +2220,13 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 "Abri o WhatsApp para você escolher o contato manualmente."
         }
 
-        _messages.value = _messages.value + ChatMessageItem(
-            id = "wa_${System.nanoTime()}",
-            isUser = false,
-            text = responseText,
-            source = InteractionSource.COMMAND
+        appendMessageItem(
+            ChatMessageItem(
+                id = "wa_${System.nanoTime()}",
+                isUser = false,
+                text = responseText,
+                source = InteractionSource.COMMAND
+            )
         )
         if (preferences.value.autoSpeakEnabled) {
             voiceManager.speak(responseText)
@@ -1608,10 +2242,934 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openProjectStudio(initialTab: Int? = null) {
+        _projectStudioState.update { state ->
+            state.copy(
+                selectedTab = initialTab ?: state.selectedTab,
+                statusMessage = null,
+                statusIsError = false
+            )
+        }
+        _showProjectStudio.value = true
+        _events.tryEmit(ElizaUiEvent.OpenProjectStudioModal)
+        if (_projectStudioState.value.activeWorkspace == null) {
+            val latest = projectWorkspaces.value.firstOrNull()
+            if (latest != null) {
+                selectProjectWorkspace(latest)
+            }
+        }
+    }
+
+    fun dismissProjectStudio() {
+        _showProjectStudio.value = false
+    }
+
+    fun setProjectStudioTab(tabIndex: Int) {
+        _projectStudioState.update { it.copy(selectedTab = tabIndex.coerceIn(0, 2)) }
+    }
+
+    fun selectProjectFile(relativePath: String) {
+        _projectStudioState.update { state ->
+            val next = if (state.selectedFilePath == relativePath) null else relativePath
+            state.copy(selectedFilePath = next)
+        }
+    }
+
+    fun linkLocalProjectFolder(treeUri: Uri) {
+        _showProjectStudio.value = true
+        _events.tryEmit(ElizaUiEvent.OpenProjectStudioModal)
+        val hasWrite = fileManager.tryTakePersistableReadWritePermission(treeUri)
+        val folderName = fileManager.extractTreeDisplayName(treeUri)
+        viewModelScope.launch {
+            _projectStudioState.update {
+                it.copy(
+                    isScanning = true,
+                    selectedTab = 0,
+                    statusMessage = "Escaneando arquivos de \"$folderName\"…",
+                    statusIsError = false
+                )
+            }
+            val scanResult = fileManager.scanProjectTree(treeUri)
+            scanResult.onSuccess { files ->
+                val stack = ProjectWorkspaceEngine.detectStack(
+                    paths = files.map { it.relativePath },
+                    sampleTextMap = files.take(8).associate { it.relativePath to it.content }
+                )
+                val findings = ProjectWorkspaceEngine.auditProjectFiles(files)
+                val workspace = projectWorkspaceRepository.upsertSafWorkspace(
+                    name = folderName,
+                    treeUriString = treeUri.toString(),
+                    detectedStack = stack
+                )
+                val summary = ProjectWorkspaceEngine.formatAuditReport(workspace.name, stack, files, findings)
+                projectWorkspaceRepository.updateAudit(workspace.id, stack, summary)
+                _projectStudioState.update {
+                    it.copy(
+                        activeWorkspace = workspace.copy(lastReviewSummary = summary),
+                        scannedFiles = files,
+                        selectedFilePath = null,
+                        auditFindings = findings,
+                        isScanning = false,
+                        provisionTargetName = workspace.name,
+                        statusMessage = if (hasWrite) {
+                            "${files.size} arquivos carregados ($stack). Permissão de leitura e gravação ativa."
+                        } else {
+                            "${files.size} arquivos carregados ($stack). Leitura ativa."
+                        },
+                        statusIsError = false
+                    )
+                }
+            }.onFailure { err ->
+                _projectStudioState.update {
+                    it.copy(
+                        isScanning = false,
+                        statusMessage = err.localizedMessage ?: "Não foi possível escanear esta pasta.",
+                        statusIsError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun importGithubProject(repoInput: String) {
+        val currentPrefs = preferences.value
+        val canUseNet = isOnline.value && !currentPrefs.localPrivacyMode && currentPrefs.internetAccessAllowed
+        if (!canUseNet) {
+            _projectStudioState.update {
+                it.copy(
+                    statusMessage = "Rede bloqueada ou offline. Conecte-se para escanear um repositório do GitHub.",
+                    statusIsError = true
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            _projectStudioState.update {
+                it.copy(
+                    isScanning = true,
+                    selectedTab = 0,
+                    statusMessage = "Lendo árvore de arquivos de \"$repoInput\" no GitHub…",
+                    statusIsError = false
+                )
+            }
+            ProjectWorkspaceEngine.fetchPublicGithubProject(repoInput)
+                .onSuccess { (slug, stack, files) ->
+                    val findings = ProjectWorkspaceEngine.auditProjectFiles(files)
+                    val summary = ProjectWorkspaceEngine.formatAuditReport(slug, stack, files, findings)
+                    val workspace = projectWorkspaceRepository.upsertGithubWorkspace(
+                        repoSlug = slug,
+                        detectedStack = stack,
+                        summary = summary
+                    )
+                    _projectStudioState.update {
+                        it.copy(
+                            activeWorkspace = workspace,
+                            scannedFiles = files,
+                            selectedFilePath = null,
+                            auditFindings = findings,
+                            isScanning = false,
+                            provisionTargetName = workspace.name,
+                            statusMessage = "Repositório $slug carregado (${files.size} arquivos · $stack).",
+                            statusIsError = false
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _projectStudioState.update {
+                        it.copy(
+                            isScanning = false,
+                            statusMessage = err.localizedMessage ?: "Falha ao ler repositório do GitHub.",
+                            statusIsError = true
+                        )
+                    }
+                }
+        }
+    }
+
+    fun selectProjectWorkspace(workspace: ProjectWorkspaceEntity) {
+        viewModelScope.launch {
+            _projectStudioState.update {
+                it.copy(
+                    activeWorkspace = workspace,
+                    provisionTargetName = workspace.name,
+                    reviewOutput = workspace.lastReviewSummary.ifBlank { it.reviewOutput },
+                    statusMessage = "Carregando ${workspace.name}…",
+                    statusIsError = false
+                )
+            }
+            rescanWorkspaceEntity(workspace)
+        }
+    }
+
+    fun rescanActiveWorkspace() {
+        val current = _projectStudioState.value.activeWorkspace ?: return
+        viewModelScope.launch {
+            rescanWorkspaceEntity(current)
+        }
+    }
+
+    private suspend fun rescanWorkspaceEntity(workspace: ProjectWorkspaceEntity) {
+        _projectStudioState.update { it.copy(isScanning = true, statusIsError = false) }
+        if (workspace.sourceType == "SAF_FOLDER" && workspace.treeUriString.isNotBlank()) {
+            val uri = runCatching { Uri.parse(workspace.treeUriString) }.getOrNull()
+            if (uri == null) {
+                _projectStudioState.update {
+                    it.copy(isScanning = false, statusMessage = "URI da pasta inválida.", statusIsError = true)
+                }
+                return
+            }
+            fileManager.scanProjectTree(uri)
+                .onSuccess { files ->
+                    val stack = ProjectWorkspaceEngine.detectStack(
+                        paths = files.map { it.relativePath },
+                        sampleTextMap = files.take(8).associate { it.relativePath to it.content }
+                    )
+                    val findings = ProjectWorkspaceEngine.auditProjectFiles(files)
+                    projectWorkspaceRepository.updateAudit(workspace.id, stack, workspace.lastReviewSummary)
+                    _projectStudioState.update {
+                        it.copy(
+                            activeWorkspace = workspace.copy(detectedStack = stack),
+                            scannedFiles = files,
+                            auditFindings = findings,
+                            isScanning = false,
+                            statusMessage = "${files.size} arquivos atualizados ($stack).",
+                            statusIsError = false
+                        )
+                    }
+                }
+                .onFailure {
+                    _projectStudioState.update {
+                        it.copy(
+                            isScanning = false,
+                            statusMessage = "Permissão da pasta expirou ou foi movida. Toque em \"Vincular pasta\" novamente.",
+                            statusIsError = true
+                        )
+                    }
+                }
+        } else if (workspace.sourceType == "GITHUB" && workspace.githubRepo.isNotBlank()) {
+            val prefs = preferences.value
+            if (!isOnline.value || prefs.localPrivacyMode || !prefs.internetAccessAllowed) {
+                _projectStudioState.update {
+                    it.copy(
+                        isScanning = false,
+                        scannedFiles = emptyList(),
+                        auditFindings = emptyList(),
+                        statusMessage = "Modo offline: última revisão salva restaurada para ${workspace.name}.",
+                        statusIsError = false
+                    )
+                }
+                return
+            }
+            ProjectWorkspaceEngine.fetchPublicGithubProject(workspace.githubRepo)
+                .onSuccess { (_, stack, files) ->
+                    val findings = ProjectWorkspaceEngine.auditProjectFiles(files)
+                    _projectStudioState.update {
+                        it.copy(
+                            activeWorkspace = workspace.copy(detectedStack = stack),
+                            scannedFiles = files,
+                            auditFindings = findings,
+                            isScanning = false,
+                            statusMessage = "${files.size} arquivos sincronizados de ${workspace.githubRepo}.",
+                            statusIsError = false
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _projectStudioState.update {
+                        it.copy(
+                            isScanning = false,
+                            statusMessage = err.localizedMessage ?: "Não foi possível sincronizar o repositório.",
+                            statusIsError = true
+                        )
+                    }
+                }
+        } else {
+            _projectStudioState.update { it.copy(isScanning = false, statusMessage = null) }
+        }
+    }
+
+    fun deleteProjectWorkspace(workspaceId: Long) {
+        viewModelScope.launch {
+            projectWorkspaceRepository.deleteWorkspace(workspaceId)
+            _projectStudioState.update { state ->
+                if (state.activeWorkspace?.id == workspaceId) {
+                    ProjectStudioUiState(selectedTab = state.selectedTab)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun runProjectReview(mode: String, snippetOrFile: String? = null) {
+        val studio = _projectStudioState.value
+        val prefs = preferences.value
+        val canUseNet = isOnline.value && !prefs.localPrivacyMode && prefs.internetAccessAllowed
+        val canUseCloudAi = canUseNet && prefs.aiAssistantEnabled
+
+        viewModelScope.launch {
+            _projectStudioState.update {
+                it.copy(
+                    selectedTab = 1,
+                    isReviewing = true,
+                    statusMessage = "Analisando projeto com ElizaAI…",
+                    statusIsError = false
+                )
+            }
+
+            if (mode != "SNIPPET" && studio.scannedFiles.isEmpty()) {
+                _projectStudioState.update {
+                    it.copy(
+                        isReviewing = false,
+                        statusMessage = "Vincule uma pasta ou importe um repositório antes, ou cole um trecho de código abaixo.",
+                        statusIsError = true
+                    )
+                }
+                return@launch
+            }
+
+            if (!canUseCloudAi) {
+                val report = if (mode == "SNIPPET" && !snippetOrFile.isNullOrBlank()) {
+                    val pseudo = ProjectSourceFile(
+                        relativePath = "trecho_colado.txt",
+                        content = snippetOrFile,
+                        sizeBytes = snippetOrFile.toByteArray().size.toLong(),
+                        lineCount = snippetOrFile.lines().size
+                    )
+                    val findings = ProjectWorkspaceEngine.auditProjectFiles(listOf(pseudo))
+                    ProjectWorkspaceEngine.formatAuditReport("Trecho Colado", "Análise Estática", listOf(pseudo), findings)
+                } else {
+                    val wsName = studio.activeWorkspace?.name ?: "Projeto Local"
+                    val stack = studio.activeWorkspace?.detectedStack ?: "Projeto"
+                    ProjectWorkspaceEngine.formatAuditReport(wsName, stack, studio.scannedFiles, studio.auditFindings)
+                }
+                _projectStudioState.update {
+                    it.copy(
+                        isReviewing = false,
+                        reviewOutput = report,
+                        reviewProviderLabel = "Auditor Estático Local (Offline)",
+                        statusMessage = "Auditoria local concluída.",
+                        statusIsError = false
+                    )
+                }
+                return@launch
+            }
+
+            val wsName = studio.activeWorkspace?.name ?: "Projeto"
+            val stack = studio.activeWorkspace?.detectedStack ?: "Software"
+            val focusedPath = if (mode == "FILE_REVIEW") snippetOrFile else null
+            val projectContext = if (studio.scannedFiles.isNotEmpty()) {
+                ProjectWorkspaceEngine.buildProjectContextForAi(
+                    projectName = wsName,
+                    stack = stack,
+                    files = studio.scannedFiles,
+                    findings = studio.auditFindings,
+                    focusedFilePath = focusedPath
+                )
+            } else {
+                ""
+            }
+
+            val prompt = when (mode) {
+                "SUGGESTIONS" -> "Faça uma análise construtiva do projeto abaixo em português do Brasil e forneça sugestões priorizadas de melhoria: refatorações, performance, UX/DX, testes e próximos arquivos que vale provisionar.\n\n$projectContext"
+                "SECURITY" -> "Faça uma auditoria focada em segurança, vulnerabilidades, tratamento de erros, validação de entradas, permissões e segredos expostos no projeto abaixo (em português do Brasil).\n\n$projectContext"
+                "ARCHITECTURE" -> "Avalie a arquitetura, organização de pastas, modularização e escalabilidade do projeto abaixo e proponha um plano técnico objetivo em português do Brasil.\n\n$projectContext"
+                "FILE_REVIEW" -> "Faça um code review detalhado focando especialmente no arquivo \"$focusedPath\" no contexto do projeto abaixo (em português do Brasil), apontando bugs, edge cases e melhorias concretas com trechos corrigidos quando útil.\n\n$projectContext"
+                "SNIPPET" -> buildString {
+                    append("Revise e responda em português do Brasil sobre o seguinte código/solicitação técnica. Aponte bugs, riscos de segurança e sugestões práticas de melhoria:\n\n")
+                    append(snippetOrFile.orEmpty())
+                    if (projectContext.isNotBlank()) {
+                        append("\n\nContexto resumido do projeto ativo:\n")
+                        append(projectContext.take(6_000))
+                    }
+                }
+                else -> "Faça um Code Review técnico completo em português do Brasil do projeto abaixo: liste bugs potenciais, riscos de segurança, dívidas técnicas e sugestões acionáveis por arquivo.\n\n$projectContext"
+            }
+
+            try {
+                val res = aiOrchestrator.orchestrateReply(
+                    userMessage = prompt,
+                    recentTurns = emptyList(),
+                    attachedFile = null,
+                    learnedContext = emptyList(),
+                    memoryContext = emptyList(),
+                    internetContext = null,
+                    useGoogleSearch = false,
+                    orchestrationMode = prefs.aiOrchestrationMode
+                ) { partial ->
+                    _projectStudioState.update { it.copy(reviewOutput = partial) }
+                }
+                studio.activeWorkspace?.let { ws ->
+                    projectWorkspaceRepository.updateAudit(ws.id, stack, res.text)
+                }
+                _projectStudioState.update {
+                    it.copy(
+                        isReviewing = false,
+                        reviewOutput = res.text,
+                        reviewProviderLabel = res.providerLabel,
+                        statusMessage = "Revisão concluída (${res.providerLabel}).",
+                        statusIsError = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Project AI review failed", e)
+                _projectStudioState.update {
+                    it.copy(
+                        isReviewing = false,
+                        statusMessage = e.localizedMessage ?: "Falha na revisão com IA.",
+                        statusIsError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendProjectReviewToChat(reviewText: String) {
+        if (reviewText.isBlank()) return
+        val wsName = _projectStudioState.value.activeWorkspace?.name ?: "Projeto"
+        appendAndSaveLocalReply(
+            userPrompt = "Revisão técnica: $wsName",
+            replyText = reviewText,
+            autoSpeak = false
+        )
+        _showProjectStudio.value = false
+        _events.tryEmit(ElizaUiEvent.ShowNotice("Revisão enviada para a conversa principal."))
+    }
+
+    fun previewTemplateProvision(kind: ProvisionTemplateKind, targetNameInput: String) {
+        val studio = _projectStudioState.value
+        val name = studio.activeWorkspace?.name ?: targetNameInput.trim().ifBlank { "MeuProjetoEliza" }
+        val stack = studio.activeWorkspace?.detectedStack ?: when (kind) {
+            ProvisionTemplateKind.STARTER_NODE_TS_API -> "Node.js API · TypeScript"
+            ProvisionTemplateKind.STARTER_PYTHON_FASTAPI -> "Python FastAPI"
+            ProvisionTemplateKind.STARTER_KOTLIN_MODULE -> "Android / Kotlin"
+            else -> "Projeto"
+        }
+        val files = ProjectWorkspaceEngine.buildTemplateFiles(
+            kind = kind,
+            projectName = name,
+            detectedStack = stack,
+            files = studio.scannedFiles,
+            findings = studio.auditFindings
+        )
+        _projectStudioState.update {
+            it.copy(
+                selectedTab = 2,
+                provisionTargetName = name,
+                pendingProvisionSummary = "Template \"${kind.titlePt}\" pronto (${files.size} arquivo(s))",
+                pendingProvisionFiles = files,
+                statusMessage = "Prévia gerada! Revise os arquivos e toque em Gravar.",
+                statusIsError = false
+            )
+        }
+    }
+
+    fun previewAiProvision(goal: String, targetNameInput: String) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isBlank()) return
+        val prefs = preferences.value
+        val canUseCloudAi = isOnline.value && !prefs.localPrivacyMode && prefs.internetAccessAllowed && prefs.aiAssistantEnabled
+        if (!canUseCloudAi) {
+            _projectStudioState.update {
+                it.copy(
+                    statusMessage = "Conecte-se ao Gemini IA online ou escolha um dos templates offline acima.",
+                    statusIsError = true
+                )
+            }
+            return
+        }
+
+        val studio = _projectStudioState.value
+        val name = studio.activeWorkspace?.name ?: targetNameInput.trim().ifBlank { "MeuProjetoEliza" }
+        val stack = studio.activeWorkspace?.detectedStack ?: "A definir conforme pedido"
+        val contextSnippet = if (studio.scannedFiles.isNotEmpty()) {
+            ProjectWorkspaceEngine.buildProjectContextForAi(
+                projectName = name,
+                stack = stack,
+                files = studio.scannedFiles,
+                findings = studio.auditFindings,
+                maxPromptChars = 10_000
+            )
+        } else {
+            "Projeto novo sem arquivos prévios."
+        }
+
+        viewModelScope.launch {
+            _projectStudioState.update {
+                it.copy(
+                    selectedTab = 2,
+                    isProvisioning = true,
+                    provisionTargetName = name,
+                    statusMessage = "Provisionando arquivos com Gemini…",
+                    statusIsError = false
+                )
+            }
+            try {
+                val plan = aiService.generateStructuredProvisionPlan(
+                    "Solicitação de provisionamento: $cleanGoal\n" +
+                        "Nome do projeto: $name\n" +
+                        "Stack atual: $stack\n\n" +
+                        "Contexto existente:\n$contextSnippet\n\n" +
+                        "Gere somente arquivos necessários, completos, limpos e seguros."
+                )
+                _projectStudioState.update {
+                    it.copy(
+                        isProvisioning = false,
+                        pendingProvisionSummary = plan.summary,
+                        pendingProvisionFiles = plan.files,
+                        statusMessage = "Prévia de ${plan.files.size} arquivo(s) gerada! Confira antes de gravar.",
+                        statusIsError = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI project provisioning failed", e)
+                _projectStudioState.update {
+                    it.copy(
+                        isProvisioning = false,
+                        statusMessage = e.localizedMessage ?: "Não foi possível gerar o provisionamento.",
+                        statusIsError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearPendingProvision() {
+        _projectStudioState.update {
+            it.copy(pendingProvisionSummary = "", pendingProvisionFiles = emptyList())
+        }
+    }
+
+    fun applyPendingProvision(targetNameInput: String) {
+        val studio = _projectStudioState.value
+        val files = studio.pendingProvisionFiles
+        if (files.isEmpty()) return
+
+        viewModelScope.launch {
+            _projectStudioState.update {
+                it.copy(isProvisioning = true, statusMessage = "Gravando arquivos…", statusIsError = false)
+            }
+
+            val linkedTree = studio.activeWorkspace?.treeUriString
+                ?.takeIf { studio.activeWorkspace.sourceType == "SAF_FOLDER" && it.isNotBlank() }
+                ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+            if (linkedTree != null) {
+                var written = 0
+                var lastErr: Throwable? = null
+                for (spec in files) {
+                    fileManager.writeFileInProjectTree(linkedTree, spec.relativePath, spec.content)
+                        .onSuccess { written++ }
+                        .onFailure { lastErr = it }
+                }
+                if (written > 0) {
+                    val activeWs = studio.activeWorkspace
+                    activeWs?.let { rescanWorkspaceEntity(it) }
+                    val msg = "$written de ${files.size} arquivo(s) gravados na pasta \"${activeWs?.name.orEmpty()}\"."
+                    _projectStudioState.update {
+                        it.copy(
+                            isProvisioning = false,
+                            pendingProvisionFiles = emptyList(),
+                            pendingProvisionSummary = "",
+                            statusMessage = msg,
+                            statusIsError = written < files.size
+                        )
+                    }
+                    appendAndSaveLocalReply(
+                        "Provisionar ${studio.activeWorkspace.name}",
+                        msg,
+                        preferences.value.autoSpeakEnabled
+                    )
+                } else {
+                    _projectStudioState.update {
+                        it.copy(
+                            isProvisioning = false,
+                            statusMessage = lastErr?.localizedMessage ?: "Sem permissão de escrita na pasta vinculada. Re-vincule a pasta ou crie em Downloads.",
+                            statusIsError = true
+                        )
+                    }
+                }
+            } else {
+                val projName = targetNameInput.trim()
+                    .ifBlank { studio.activeWorkspace?.name ?: "ProjetoEliza" }
+                fileManager.createProjectFilesInDownloads(projName, files)
+                    .onSuccess { created ->
+                        val msg = "${created.size} arquivo(s) provisionados em Downloads/ElizaAI/Projetos/$projName."
+                        _projectStudioState.update {
+                            it.copy(
+                                isProvisioning = false,
+                                pendingProvisionFiles = emptyList(),
+                                pendingProvisionSummary = "",
+                                statusMessage = msg,
+                                statusIsError = false
+                            )
+                        }
+                        appendAndSaveLocalReply(
+                            "Provisionar $projName",
+                            "$msg\n" + created.joinToString("\n") { "• ${it.displayName}" },
+                            preferences.value.autoSpeakEnabled
+                        )
+                    }
+                    .onFailure { err ->
+                        _projectStudioState.update {
+                            it.copy(
+                                isProvisioning = false,
+                                statusMessage = err.localizedMessage ?: "Falha ao gravar os arquivos provisionados.",
+                                statusIsError = true
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    fun saveProjectWebhook(workspaceId: Long, webhookUrl: String, authToken: String) {
+        viewModelScope.launch {
+            projectWorkspaceRepository.updateDeployWebhook(workspaceId, webhookUrl, authToken)
+                .onSuccess {
+                    val refreshed = projectWorkspaceRepository.getAllOnce().firstOrNull { it.id == workspaceId }
+                    _projectStudioState.update {
+                        it.copy(
+                            activeWorkspace = refreshed ?: it.activeWorkspace,
+                            webhookStatusMessage = if (webhookUrl.isBlank()) "Webhook removido." else "Webhook HTTPS salvo com segurança."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _projectStudioState.update {
+                        it.copy(webhookStatusMessage = err.localizedMessage ?: "URL de webhook inválida.")
+                    }
+                }
+        }
+    }
+
+    fun triggerProjectWebhook(workspace: ProjectWorkspaceEntity) {
+        val prefs = preferences.value
+        if (!isOnline.value || prefs.localPrivacyMode || !prefs.internetAccessAllowed) {
+            _projectStudioState.update {
+                it.copy(webhookStatusMessage = "Conecte-se e libere o acesso à internet para acionar o deploy.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _projectStudioState.update { it.copy(webhookStatusMessage = "Acionando pipeline…") }
+            projectWorkspaceRepository.triggerDeployWebhook(workspace)
+                .onSuccess { msg ->
+                    _projectStudioState.update { it.copy(webhookStatusMessage = msg) }
+                }
+                .onFailure { err ->
+                    _projectStudioState.update {
+                        it.copy(webhookStatusMessage = err.localizedMessage ?: "Falha ao acionar webhook.")
+                    }
+                }
+        }
+    }
+
+    fun openInBrowser(url: String, autoReadAfterLoad: Boolean = false) {
+        _browserRequest.value = BrowserModalRequest(
+            url = url.ifBlank { "https://duckduckgo.com" },
+            autoReadAfterLoad = autoReadAfterLoad
+        )
+    }
+
+    fun dismissBrowser() {
+        _browserRequest.value = null
+    }
+
+    fun summarizeBrowserPage(url: String, title: String, extractedText: String) {
+        _browserRequest.value = null
+        val cleanText = extractedText.trim()
+        if (cleanText.isBlank()) {
+            appendAndSaveLocalReply(
+                "Ler página: $url",
+                "Não encontrei texto legível suficiente na página \"$title\" ($url).",
+                preferences.value.autoSpeakEnabled
+            )
+            return
+        }
+
+        val currentPrefs = preferences.value
+        val canUseNetwork = isOnline.value && !currentPrefs.localPrivacyMode && currentPrefs.internetAccessAllowed
+        val canUseCloudAi = canUseNetwork && currentPrefs.aiAssistantEnabled
+        if (!canUseCloudAi) {
+            val preview = "Resumo local de \"$title\" ($url):\n\n${cleanText.take(900)}"
+            appendAndSaveLocalReply("Ler página: $title", preview, currentPrefs.autoSpeakEnabled)
+            return
+        }
+
+        val streamId = "web_${System.nanoTime()}"
+        val userLabel = "Ler página: $title ($url)"
+        appendMessageItem(
+            ChatMessageItem(
+                id = "user_web_${System.nanoTime()}",
+                isUser = true,
+                text = userLabel
+            )
+        )
+
+        viewModelScope.launch {
+            _aiState.value = AiRequestState.Loading
+            appendMessageItem(
+                ChatMessageItem(
+                    id = streamId,
+                    isUser = false,
+                    text = "",
+                    source = InteractionSource.AI,
+                    actionUrl = url,
+                    actionLabel = "Voltar à página",
+                    isStreaming = true
+                )
+            )
+            try {
+                val prompt = "Você está lendo a página aberta no mini-navegador da Eliza.\n" +
+                    "Título: $title\nURL: $url\n\n" +
+                    "Conteúdo visível da página:\n${cleanText.take(4500)}\n\n" +
+                    "Resuma de forma clara e objetiva em português do Brasil os principais pontos e informações úteis dessa página."
+                val res = aiOrchestrator.orchestrateReply(
+                    userMessage = prompt,
+                    recentTurns = emptyList(),
+                    attachedFile = null,
+                    learnedContext = emptyList(),
+                    memoryContext = emptyList(),
+                    internetContext = null,
+                    useGoogleSearch = false,
+                    orchestrationMode = currentPrefs.aiOrchestrationMode
+                ) { partial ->
+                    _aiState.value = AiRequestState.Streaming(partial)
+                    updateAssistantBubble(streamId, partial, isStreaming = true)
+                }
+                _aiState.value = AiRequestState.Idle
+                updateAssistantBubble(
+                    id = streamId,
+                    newText = res.text,
+                    isStreaming = false,
+                    providerLabel = res.providerLabel
+                )
+                if (preferences.value.autoSpeakEnabled) {
+                    voiceManager.speak(res.text)
+                }
+                interactionRepository.saveInteraction(
+                    InteractionEntity(
+                        userMessage = userLabel,
+                        assistantResponse = res.text,
+                        source = InteractionSource.AI.name,
+                        actionUrl = url,
+                        actionLabel = "Abrir no navegador"
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Browser summary failed", e)
+                val fallback = "Conteúdo principal de \"$title\":\n\n${cleanText.take(750)}"
+                _aiState.value = AiRequestState.Idle
+                updateAssistantBubble(streamId, fallback, isStreaming = false)
+            }
+        }
+    }
+
+    fun openNavigationGuide() {
+        if (_activeNavigationRoute.value != null) {
+            _showNavigationGuide.value = true
+        }
+    }
+
+    fun dismissNavigationGuide() {
+        _showNavigationGuide.value = false
+    }
+
+    fun selectNavigationStep(index: Int) {
+        val route = _activeNavigationRoute.value ?: return
+        val clamped = index.coerceIn(0, route.steps.lastIndex.coerceAtLeast(0))
+        _activeNavigationRoute.value = route.copy(currentStepIndex = clamped)
+    }
+
+    fun nextNavigationStep(announceVoice: Boolean = true): String {
+        val route = _activeNavigationRoute.value
+            ?: return "Nenhuma rota ativa no momento. Diga por exemplo: \"me guie até a Avenida Paulista\"."
+        val nextIdx = (route.currentStepIndex + 1).coerceAtMost(route.steps.lastIndex)
+        val updated = route.copy(currentStepIndex = nextIdx)
+        _activeNavigationRoute.value = updated
+        val step = updated.currentStep
+        val msg = if (nextIdx == updated.steps.lastIndex && route.currentStepIndex == nextIdx) {
+            "Você já está no último passo: ${step?.instructionPt ?: "chegada ao destino"}."
+        } else {
+            "Passo ${nextIdx + 1} de ${updated.steps.size}: ${step?.instructionPt.orEmpty()}"
+        }
+        if (announceVoice && preferences.value.autoSpeakEnabled) {
+            voiceManager.speak(msg)
+        }
+        return msg
+    }
+
+    fun previousNavigationStep(announceVoice: Boolean = true): String {
+        val route = _activeNavigationRoute.value
+            ?: return "Nenhuma rota ativa no momento."
+        val prevIdx = (route.currentStepIndex - 1).coerceAtLeast(0)
+        val updated = route.copy(currentStepIndex = prevIdx)
+        _activeNavigationRoute.value = updated
+        val step = updated.currentStep
+        val msg = "Passo ${prevIdx + 1} de ${updated.steps.size}: ${step?.instructionPt.orEmpty()}"
+        if (announceVoice && preferences.value.autoSpeakEnabled) {
+            voiceManager.speak(msg)
+        }
+        return msg
+    }
+
+    fun speakCurrentNavigationStep(): String {
+        val route = _activeNavigationRoute.value
+            ?: return "Nenhuma rota ativa no momento."
+        val step = route.currentStep ?: return "Nenhuma instrução disponível."
+        val msg = "Passo ${route.currentStepIndex + 1} de ${route.steps.size}: ${step.instructionPt}"
+        voiceManager.speak(msg)
+        return msg
+    }
+
+    fun recalculateNavigationRoute() {
+        val route = _activeNavigationRoute.value ?: return
+        executeNavigationGuidance(
+            userPrompt = "Recalcular rota para ${route.destinationName}",
+            action = ElizaAction.NavigateGps(route.destinationName, route.travelMode),
+            openModal = true
+        )
+    }
+
     fun onLocationPermissionResult(@Suppress("UNUSED_PARAMETER") granted: Boolean) {
-        val pending = pendingWeatherAction ?: return
-        pendingWeatherAction = null
-        executeWeatherLookup(userPrompt = pending.first, action = pending.second)
+        pendingWeatherAction?.let { pending ->
+            pendingWeatherAction = null
+            executeWeatherLookup(userPrompt = pending.first, action = pending.second)
+        }
+        pendingNavigationAction?.let { pendingNav ->
+            pendingNavigationAction = null
+            executeNavigationGuidance(userPrompt = pendingNav.first, action = pendingNav.second)
+        }
+    }
+
+    private fun executeNavigationGuidance(
+        userPrompt: String,
+        action: ElizaAction.NavigateGps,
+        openModal: Boolean = true
+    ) {
+        val currentPrefs = preferences.value
+        val canUseNetwork = isOnline.value && !currentPrefs.localPrivacyMode && currentPrefs.internetAccessAllowed
+        if (!canUseNetwork) {
+            val mapsUrl = DeviceNavigationEngine.buildGoogleMapsDirectionUrl(action.destination, action.travelMode)
+            val fallback = DeviceProductivityController.launchNavigation(getApplication(), action.destination)
+            appendMessageItem(
+                ChatMessageItem(
+                    id = "nav_off_${System.nanoTime()}",
+                    isUser = false,
+                    text = "$fallback (Modo offline ou Privacidade Local ativo — sem cálculo de rota online pela Eliza.)",
+                    source = InteractionSource.COMMAND,
+                    actionUrl = mapsUrl,
+                    actionLabel = "Abrir no Google Maps"
+                )
+            )
+            if (currentPrefs.autoSpeakEnabled) {
+                voiceManager.speak(fallback)
+            }
+            return
+        }
+
+        val loadingId = "nav_${System.nanoTime()}"
+        viewModelScope.launch {
+            _aiState.value = AiRequestState.Loading
+            appendMessageItem(
+                ChatMessageItem(
+                    id = loadingId,
+                    isUser = false,
+                    text = "",
+                    source = InteractionSource.COMMAND,
+                    isStreaming = true
+                )
+            )
+            try {
+                when (
+                    val outcome = DeviceNavigationEngine.calculateRoute(
+                        context = getApplication(),
+                        destinationQuery = action.destination,
+                        travelMode = action.travelMode
+                    )
+                ) {
+                    is NavigationOutcome.Success -> {
+                        _aiState.value = AiRequestState.Idle
+                        val route = outcome.route
+                        _activeNavigationRoute.value = route
+                        if (openModal) {
+                            _showNavigationGuide.value = true
+                        }
+                        val firstSteps = route.steps.take(3).mapIndexed { idx, step ->
+                            "${idx + 1}. ${step.instructionPt}"
+                        }.joinToString("\n")
+                        val replyText = buildString {
+                            append("Rota para ${route.destinationName} (${if (route.isFoot) "a pé" else "de carro"}): ")
+                            append("${route.totalDistanceText} · tempo estimado ${route.totalDurationText}.\n")
+                            append("Origem: ${route.originLabel}\n\n")
+                            append("Primeiros passos:\n")
+                            append(firstSteps)
+                            if (route.steps.size > 3) {
+                                append("\n\nDiga \"próximo passo\" ou toque no Guia GPS acima para acompanhar tudo passo a passo.")
+                            }
+                        }
+                        _messages.value = _messages.value.map { item ->
+                            if (item.id == loadingId) {
+                                item.copy(
+                                    text = replyText,
+                                    actionUrl = route.externalMapsUrl,
+                                    actionLabel = "Abrir no Google Maps",
+                                    isStreaming = false
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                        val spoken = "Rota traçada para ${route.destinationName}, ${route.totalDistanceText}, cerca de ${route.totalDurationText}. " +
+                            "Primeiro passo: ${route.steps.firstOrNull()?.instructionPt.orEmpty()}"
+                        if (preferences.value.autoSpeakEnabled) {
+                            voiceManager.speak(spoken)
+                        }
+                        interactionRepository.saveInteraction(
+                            InteractionEntity(
+                                userMessage = userPrompt,
+                                assistantResponse = replyText,
+                                source = InteractionSource.COMMAND.name,
+                                actionUrl = route.externalMapsUrl,
+                                actionLabel = "Abrir no Google Maps"
+                            )
+                        )
+                    }
+
+                    is NavigationOutcome.Failure -> {
+                        _aiState.value = AiRequestState.Idle
+                        _messages.value = _messages.value.map { item ->
+                            if (item.id == loadingId) {
+                                item.copy(
+                                    text = outcome.message,
+                                    actionUrl = outcome.fallbackMapsUrl,
+                                    actionLabel = if (outcome.fallbackMapsUrl != null) "Abrir no Google Maps" else null,
+                                    isStreaming = false
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                        if (preferences.value.autoSpeakEnabled) {
+                            voiceManager.speak(outcome.message)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Navigation guidance failed", e)
+                removeBubble(loadingId)
+                _aiState.value = AiRequestState.Error(e.localizedMessage ?: "Falha ao calcular rota GPS.")
+            }
+        }
     }
 
     private fun executeWeatherLookup(userPrompt: String, action: ElizaAction.CheckWeather) {
@@ -1629,12 +3187,14 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         val loadingId = "weather_${System.nanoTime()}"
         viewModelScope.launch {
             _aiState.value = AiRequestState.Loading
-            _messages.value = _messages.value + ChatMessageItem(
-                id = loadingId,
-                isUser = false,
-                text = "",
-                source = InteractionSource.COMMAND,
-                isStreaming = true
+            appendMessageItem(
+                ChatMessageItem(
+                    id = loadingId,
+                    isUser = false,
+                    text = "",
+                    source = InteractionSource.COMMAND,
+                    isStreaming = true
+                )
             )
 
             try {
@@ -1752,7 +3312,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 text = effectiveText,
                 attachmentName = currentAttachment?.displayName
             )
-            _messages.value = _messages.value + userItem
+            appendMessageItem(userItem)
         }
 
         if (_pendingSensitiveAuth.value != null && currentAttachment == null && allowLearnedLookup) {
@@ -1933,11 +3493,13 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         autoSpeak: Boolean
     ) {
         _aiState.value = AiRequestState.Idle
-        _messages.value = _messages.value + ChatMessageItem(
-            id = "learned_${System.nanoTime()}",
-            isUser = false,
-            text = replyText,
-            source = InteractionSource.COMMAND
+        appendMessageItem(
+            ChatMessageItem(
+                id = "learned_${System.nanoTime()}",
+                isUser = false,
+                text = replyText,
+                source = InteractionSource.COMMAND
+            )
         )
         if (autoSpeak) {
             voiceManager.speak(replyText)
@@ -2033,8 +3595,14 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                     actionUrl = action.url
                     actionLabel = action.label
                     if (!commandResult.autoLaunchWhenOnlineOnly || canUseNetwork) {
-                        _events.tryEmit(ElizaUiEvent.LaunchAction(action))
+                        openInBrowser(action.url)
                     }
+                }
+
+                is ElizaAction.OpenInBrowser -> {
+                    actionUrl = action.url
+                    actionLabel = action.label
+                    openInBrowser(action.url, autoReadAfterLoad = action.autoReadAfterLoad)
                 }
 
                 is ElizaAction.LaunchApp -> {
@@ -2264,7 +3832,28 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 is ElizaAction.NavigateGps -> {
-                    finalText = DeviceProductivityController.launchNavigation(getApplication(), action.destination)
+                    if (!DeviceNavigationEngine.hasFineOrCoarseLocationPermission(getApplication()) &&
+                        !hasPromptedLocationThisSession
+                    ) {
+                        hasPromptedLocationThisSession = true
+                        pendingNavigationAction = Pair(effectiveText, action)
+                        _events.tryEmit(ElizaUiEvent.RequestLocationPermission)
+                    } else {
+                        executeNavigationGuidance(userPrompt = effectiveText, action = action)
+                    }
+                    return
+                }
+
+                is ElizaAction.NextNavigationStep -> {
+                    finalText = nextNavigationStep(announceVoice = false)
+                }
+
+                is ElizaAction.PreviousNavigationStep -> {
+                    finalText = previousNavigationStep(announceVoice = false)
+                }
+
+                is ElizaAction.RepeatNavigationStep -> {
+                    finalText = speakCurrentNavigationStep()
                 }
 
                 is ElizaAction.PlayMusic -> {
@@ -2330,12 +3919,14 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                         val loadingId = "weather_alert_${System.nanoTime()}"
                         viewModelScope.launch {
                             _aiState.value = AiRequestState.Loading
-                            _messages.value = _messages.value + ChatMessageItem(
-                                id = loadingId,
-                                isUser = false,
-                                text = "",
-                                source = InteractionSource.COMMAND,
-                                isStreaming = true
+                            appendMessageItem(
+                                ChatMessageItem(
+                                    id = loadingId,
+                                    isUser = false,
+                                    text = "",
+                                    source = InteractionSource.COMMAND,
+                                    isStreaming = true
+                                )
                             )
                             val targetCity = action.city ?: longTermMemoryRepository.getHomeCityPreference()
                             val report = DeviceWeatherService.fetchSafetyAlerts(getApplication(), targetCity)
@@ -2447,7 +4038,8 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                     _events.tryEmit(
                         ElizaUiEvent.RequestCameraVision(
                             prompt = action.prompt,
-                            useFrontCamera = action.useFrontCamera
+                            useFrontCamera = action.useFrontCamera,
+                            technicalSchematicMode = action.technicalSchematicMode
                         )
                     )
                 }
@@ -2494,6 +4086,61 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                     return
                 }
 
+                is ElizaAction.OpenProjectStudio -> {
+                    openProjectStudio(initialTab = 0)
+                }
+
+                is ElizaAction.LinkProjectFolder -> {
+                    openProjectStudio(initialTab = 0)
+                    _events.tryEmit(ElizaUiEvent.OpenProjectFolderPicker)
+                }
+
+                is ElizaAction.ReviewProjectCode -> {
+                    val studio = _projectStudioState.value
+                    openProjectStudio(initialTab = 1)
+                    if (!action.focusOrSnippet.isNullOrBlank() && studio.scannedFiles.isEmpty()) {
+                        runProjectReview("SNIPPET", action.focusOrSnippet)
+                    } else if (studio.scannedFiles.isNotEmpty()) {
+                        runProjectReview("REVIEW", action.focusOrSnippet)
+                    } else {
+                        finalText = "Abri o Estúdio de Projetos. Vincule a pasta do projeto, importe um repositório GitHub ou cole o código para eu revisar."
+                    }
+                }
+
+                is ElizaAction.SuggestProjectImprovements -> {
+                    val studio = _projectStudioState.value
+                    openProjectStudio(initialTab = 1)
+                    if (studio.scannedFiles.isNotEmpty()) {
+                        runProjectReview("SUGGESTIONS", action.focus)
+                    } else {
+                        finalText = "Abri o Estúdio de Projetos. Conecte uma pasta ou repositório para que eu analise e gere sugestões de melhoria."
+                    }
+                }
+
+                is ElizaAction.ProvisionProjectArtifact -> {
+                    openProjectStudio(initialTab = 2)
+                    val normTarget = action.target.lowercase()
+                    val matchedTemplate = when {
+                        "docker" in normTarget || "container" in normTarget -> ProvisionTemplateKind.DOCKER_STACK
+                        "github action" in normTarget || "workflow" in normTarget || Regex("\\bci\\b").containsMatchIn(normTarget) -> ProvisionTemplateKind.GITHUB_ACTIONS_CI
+                        "gitignore" in normTarget || "env" in normTarget || "higiene" in normTarget -> ProvisionTemplateKind.SECURITY_HYGIENE
+                        "readme" in normTarget || "document" in normTarget -> ProvisionTemplateKind.TECH_README
+                        "fastapi" in normTarget || "python" in normTarget -> ProvisionTemplateKind.STARTER_PYTHON_FASTAPI
+                        "node" in normTarget || "typescript" in normTarget || "express" in normTarget -> ProvisionTemplateKind.STARTER_NODE_TS_API
+                        "kotlin" in normTarget || "compose" in normTarget || "viewmodel" in normTarget -> ProvisionTemplateKind.STARTER_KOTLIN_MODULE
+                        else -> null
+                    }
+                    if (matchedTemplate != null) {
+                        previewTemplateProvision(matchedTemplate, _projectStudioState.value.provisionTargetName)
+                    } else {
+                        previewAiProvision(action.target, _projectStudioState.value.provisionTargetName)
+                    }
+                }
+
+                is ElizaAction.OpenCapabilitiesCenter -> {
+                    _events.tryEmit(ElizaUiEvent.OpenCapabilitiesModal(action.initialTab))
+                }
+
                 is ElizaAction.OpenCalculator,
                 is ElizaAction.PickDocument,
                 is ElizaAction.PickImage,
@@ -2513,7 +4160,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 actionUrl = actionUrl,
                 actionLabel = actionLabel
             )
-            _messages.value = _messages.value + assistantItem
+            appendMessageItem(assistantItem)
 
             if (currentPrefs.autoSpeakEnabled) {
                 voiceManager.speak(finalText)
@@ -2562,11 +4209,13 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            _messages.value = _messages.value + ChatMessageItem(
-                id = "file_${System.nanoTime()}",
-                isUser = false,
-                text = localPreview,
-                source = InteractionSource.COMMAND
+            appendMessageItem(
+                ChatMessageItem(
+                    id = "file_${System.nanoTime()}",
+                    isUser = false,
+                    text = localPreview,
+                    source = InteractionSource.COMMAND
+                )
             )
             if (currentPrefs.autoSpeakEnabled) {
                 voiceManager.speak(localPreview)
@@ -2583,6 +4232,22 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        // Route gallery image attachments with hardware/schematic intent to structured Raio-X report
+        val payload = currentAttachment?.payload
+        if (payload is FilePayload.ImageBitmap &&
+            overrideAttachment == null &&
+            canUseCloudAi &&
+            HardwareVisionHelper.isHardwareOrProjectAnalysisQuery(effectiveText)
+        ) {
+            _attachedFile.value = null
+            analyzeHardwareImageForProject(
+                sourceBitmap = payload.bitmap,
+                customFocus = effectiveText,
+                appendUserBubble = false
+            )
+            return
+        }
+
         // Route to Gemini AI when online, privacy mode permits, and AI is enabled
         if (overrideAttachment == null) {
             _attachedFile.value = null
@@ -2595,12 +4260,14 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             _aiState.value = AiRequestState.Loading
-            _messages.value = _messages.value + ChatMessageItem(
-                id = streamId,
-                isUser = false,
-                text = "",
-                source = InteractionSource.AI,
-                isStreaming = true
+            appendMessageItem(
+                ChatMessageItem(
+                    id = streamId,
+                    isUser = false,
+                    text = "",
+                    source = InteractionSource.AI,
+                    isStreaming = true
+                )
             )
 
             try {
@@ -2673,6 +4340,20 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun appendMessageItem(item: ChatMessageItem) {
+        _messages.update { current ->
+            val combined = current + item
+            if (combined.size <= MAX_IN_MEMORY_CHAT_ITEMS) {
+                combined
+            } else {
+                val welcome = combined.firstOrNull { it.id == "welcome" }
+                val tailCount = if (welcome != null) MAX_IN_MEMORY_CHAT_ITEMS - 1 else MAX_IN_MEMORY_CHAT_ITEMS
+                val tail = combined.filterNot { it.id == "welcome" }.takeLast(tailCount)
+                if (welcome != null) listOf(welcome) + tail else tail
+            }
+        }
+    }
+
     private fun buildRecentTurns(): List<ChatTurn> {
         val current = _messages.value.filter { !it.isStreaming && it.id != "welcome" }
         val turns = mutableListOf<ChatTurn>()
@@ -2685,7 +4366,7 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
                 pendingUser = null
             }
         }
-        return turns
+        return turns.takeLast(12)
     }
 
     private fun updateAssistantBubble(
@@ -2718,6 +4399,8 @@ class ElizaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllHistory() {
+        lastFailedQuery = null
+        lastFailedAttachment = null
         viewModelScope.launch {
             interactionRepository.clearHistory()
         }

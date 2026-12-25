@@ -17,6 +17,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.ToneGenerator
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -61,10 +63,13 @@ import com.example.system.DeviceAppLauncher
 import com.example.system.DeviceDiagnostics
 import com.example.system.DeviceHardwareController
 import com.example.system.DeviceMessagingHelper
+import com.example.system.DeviceNavigationEngine
 import com.example.system.DeviceProductivityController
 import com.example.system.DeviceVolumeController
 import com.example.system.DeviceWeatherService
 import com.example.system.InternetLookupService
+import com.example.system.NavigationOutcome
+import com.example.system.NavigationRoutePlan
 import com.example.system.SmartHomeController
 import com.example.system.SmartHomeOutcome
 import com.example.system.WeatherOutcome
@@ -133,8 +138,15 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         const val OPEN_VOICE_PROFILES = "voice_profiles"
         const val OPEN_VOICE_ENROLL_OWNER = "voice_enroll_owner"
         const val OPEN_VOICE_ENROLL_GUEST = "voice_enroll_guest"
+        const val OPEN_PROJECT_STUDIO = "project_studio"
+        const val OPEN_CAPABILITIES_CENTER = "capabilities_center"
+        const val EXTRA_CAPABILITIES_TAB = "extra_capabilities_tab"
+        const val OPEN_BROWSER = "open_browser"
+        const val EXTRA_BROWSER_URL = "extra_browser_url"
+        const val EXTRA_BROWSER_AUTO_READ = "extra_browser_auto_read"
         const val EXTRA_CAMERA_PROMPT = "extra_camera_prompt"
         const val EXTRA_CAMERA_FRONT = "extra_camera_front"
+        const val EXTRA_CAMERA_TECHNICAL_MODE = "extra_camera_technical_mode"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -151,6 +163,9 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         private val _backgroundRmsLevel = MutableStateFlow(0f)
         val backgroundRmsLevel: StateFlow<Float> = _backgroundRmsLevel.asStateFlow()
 
+        @Volatile
+        private var activeInstance: ElizaBackgroundService? = null
+
         fun start(context: Context) {
             val intent = Intent(context, ElizaBackgroundService::class.java).apply {
                 action = ACTION_START
@@ -163,6 +178,16 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         }
 
         fun stop(context: Context) {
+            val inst = activeInstance
+            if (inst != null) {
+                inst.mainHandler.post {
+                    inst.serviceScope.launch {
+                        inst.preferencesRepository.setBackgroundListening(false)
+                    }
+                    inst.stopSelfCleanly()
+                }
+                return
+            }
             if (!_isRunning.value) return
             val intent = Intent(context, ElizaBackgroundService::class.java).apply {
                 action = ACTION_STOP
@@ -176,6 +201,17 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
 
         fun pauseMic(context: Context) {
             if (!_isRunning.value) return
+            val inst = activeInstance
+            if (inst != null) {
+                inst.isPausedForForeground = true
+                _isPausedForForeground.value = true
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    inst.pauseMicInternal()
+                } else {
+                    inst.mainHandler.post { inst.pauseMicInternal() }
+                }
+                return
+            }
             val intent = Intent(context, ElizaBackgroundService::class.java).apply {
                 action = ACTION_PAUSE_MIC
             }
@@ -186,8 +222,30 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             }
         }
 
+        suspend fun pauseMicAndAwaitRelease(context: Context, timeoutMs: Long = 650L) {
+            if (!_isRunning.value) return
+            pauseMic(context)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val inst = activeInstance ?: break
+                if (!inst.isMicHeldByBackground && !inst.isListening && inst.speechRecognizer == null) {
+                    break
+                }
+                delay(25L)
+            }
+        }
+
         fun resumeMic(context: Context) {
             if (!_isRunning.value) return
+            val inst = activeInstance
+            if (inst != null) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    inst.resumeMicInternal()
+                } else {
+                    inst.mainHandler.post { inst.resumeMicInternal() }
+                }
+                return
+            }
             val intent = Intent(context, ElizaBackgroundService::class.java).apply {
                 action = ACTION_RESUME_MIC
             }
@@ -233,18 +291,42 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var passiveMonitorJob: Job? = null
     private var voiceVerifyJob: Job? = null
+    @Volatile
+    private var activePassiveRecorder: AudioRecord? = null
+    @Volatile
+    private var isMicHeldByBackground = false
+    @Volatile
     private var isListening = false
+    @Volatile
     private var isPausedForForeground = false
     private var isExecutingCommand = false
     private var awaitingCommandUntilMs = 0L
     private var lastPartialTranscript = ""
     private var consecutiveErrors = 0
+    private var consecutiveEmptyWakeTriggers = 0
     private var avoidOfflineExtra = false
     private var pendingMediaSnapshot: ActiveMediaSnapshot? = null
     private var pendingRestoreRunnable: Runnable? = null
+    private var lastPassivePreRollPcm: ShortArray? = null
+    private var lastPassivePreRollAtMs: Long = 0L
+    @Volatile
+    private var activeBackgroundRoute: NavigationRoutePlan? = null
 
     private val restartRunnable = Runnable {
         resumeWakeEngine()
+    }
+
+    private val ttsSpeakingWatchdogRunnable = Runnable {
+        if (isSpeaking) {
+            Log.w(TAG, "TTS speaking watchdog expired; clearing speaking lock")
+            isSpeaking = false
+            ttsDuckFocus.abandon(applicationContext)
+            if (_isRunning.value && !isPausedForForeground && !isExecutingCommand) {
+                _wakeStatus.value = BackgroundWakeStatus.LISTENING_WAKE
+                scheduleMusicRestore(delayMs = 200L)
+                scheduleNextCycle(delayMs = 350L)
+            }
+        }
     }
 
     private val watchdogRunnable = Runnable {
@@ -265,8 +347,27 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun pauseMicInternal() {
+        isPausedForForeground = true
+        _isPausedForForeground.value = true
+        cancelPendingRestart()
+        cancelWatchdog()
+        stopPassiveWakeMonitor()
+        cancelVoiceVerifyJob()
+        stopListeningAndReleaseRecognizer()
+    }
+
+    private fun resumeMicInternal() {
+        isPausedForForeground = false
+        _isPausedForForeground.value = false
+        if (_isRunning.value && !isExecutingCommand && !isSpeaking) {
+            scheduleNextCycle(delayMs = 350L)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         preferencesRepository = UserPreferencesRepository(applicationContext)
         val db = ElizaDatabase.getInstance(applicationContext)
         interactionRepository = InteractionRepository(db.interactionDao())
@@ -329,22 +430,24 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             }
 
             ACTION_PAUSE_MIC -> {
-                isPausedForForeground = true
-                _isPausedForForeground.value = true
-                cancelPendingRestart()
-                cancelWatchdog()
-                stopPassiveWakeMonitor()
-                cancelVoiceVerifyJob()
-                stopListeningAndReleaseRecognizer()
+                pauseMicInternal()
                 return START_NOT_STICKY
             }
 
             ACTION_RESUME_MIC -> {
-                isPausedForForeground = false
-                _isPausedForForeground.value = false
-                if (_isRunning.value && !isExecutingCommand && !isSpeaking) {
-                    scheduleNextCycle(delayMs = 450L)
+                resumeMicInternal()
+                return START_NOT_STICKY
+            }
+        }
+
+        if (intent == null) {
+            val shouldRun = runCatching {
+                kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                    preferencesRepository.preferences.first().backgroundListeningEnabled
                 }
+            }.getOrDefault(false)
+            if (!shouldRun) {
+                stopSelfCleanly()
                 return START_NOT_STICKY
             }
         }
@@ -386,7 +489,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         isPausedForForeground = false
         _isPausedForForeground.value = false
         scheduleNextCycle(delayMs = 250L)
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -413,6 +516,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                 }
 
                 override fun onDone(utteranceId: String?) {
+                    mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
                     isSpeaking = false
                     ttsDuckFocus.abandon(applicationContext)
                     mainHandler.post {
@@ -433,6 +537,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
+                    mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
                     isSpeaking = false
                     ttsDuckFocus.abandon(applicationContext)
                     mainHandler.post {
@@ -444,6 +549,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
+                    mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
                     isSpeaking = false
                     ttsDuckFocus.abandon(applicationContext)
                     mainHandler.post {
@@ -514,6 +620,13 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
     private fun stopPassiveWakeMonitor() {
         passiveMonitorJob?.cancel()
         passiveMonitorJob = null
+        try {
+            val rec = activePassiveRecorder
+            if (rec != null && rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                rec.stop()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun cancelVoiceVerifyJob() {
@@ -611,9 +724,9 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         voiceVerifyJob = serviceScope.launch {
             try {
                 val recorded = speakerVoiceRecorder.recordUtterance(
-                    maxDurationMs = 3_400L,
-                    minSpeechBeforeAutoStopMs = 450L,
-                    silenceAutoStopMs = 800L,
+                    maxDurationMs = 3_800L,
+                    minSpeechBeforeAutoStopMs = 550L,
+                    silenceAutoStopMs = 900L,
                     preserveMusicPlayback = latestPrefs.preserveMusicPlaybackEnabled
                 ) { rms ->
                     _backgroundRmsLevel.value = rms
@@ -659,10 +772,17 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun shouldSuspendAutoMicForMedia(): Boolean {
+        return latestPrefs.preserveMusicPlaybackEnabled &&
+            MusicPlaybackPreserver.isMusicPlaying(applicationContext)
+    }
+
     /**
      * Passive low-overhead AudioRecord gate: stays open steadily without opening/closing SpeechRecognizer
      * in a loop, eliminating repeated mic chimes and mic indicator blinking. SpeechRecognizer only runs
      * once when sustained human speech onset is detected.
+     * When video/music playback (YouTube, Instagram, Spotify, etc.) is active and media preservation is enabled,
+     * the background microphone stays completely off so playback is never paused or interrupted.
      */
     private fun startPassiveWakeMonitor() {
         if (!_isRunning.value || isPausedForForeground || isExecutingCommand || isSpeaking || isListening) {
@@ -684,14 +804,39 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         _backgroundRmsLevel.value = 0f
 
         passiveMonitorJob = serviceScope.launch(Dispatchers.IO) {
+            if (shouldSuspendAutoMicForMedia()) {
+                withContext(Dispatchers.Main) {
+                    updateOngoingNotification("Pausada enquanto vídeo ou música toca (toque para falar)")
+                }
+                while (isActive &&
+                    _isRunning.value &&
+                    !isPausedForForeground &&
+                    !isExecutingCommand &&
+                    !isSpeaking &&
+                    !isListening &&
+                    shouldSuspendAutoMicForMedia()
+                ) {
+                    delay(1_100L)
+                }
+                withContext(Dispatchers.Main) {
+                    passiveMonitorJob = null
+                    _backgroundRmsLevel.value = 0f
+                    if (_isRunning.value && !isPausedForForeground && !isExecutingCommand && !isSpeaking && !isListening) {
+                        updateOngoingNotification(getString(R.string.bg_notif_listening_idle))
+                        scheduleNextCycle(delayMs = 450L)
+                    }
+                }
+                return@launch
+            }
+
             val sampleRate = 16_000
-            val frameSize = 480 // 30ms per frame
+            val frameSize = 320 // 20ms per frame for fast wake-word handoff
             val minBuffer = AudioRecord.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
-            val bufferBytes = maxOf(if (minBuffer > 0) minBuffer * 2 else 4096, frameSize * 4)
+            val bufferBytes = maxOf(if (minBuffer > 0) minBuffer * 2 else 4096, frameSize * 6)
 
             val recorder = createWakeAudioRecord(sampleRate, bufferBytes)
             if (recorder == null) {
@@ -701,22 +846,51 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                     withContext(Dispatchers.Main) {
                         passiveMonitorJob = null
                         if (_isRunning.value && !isPausedForForeground && !isExecutingCommand && !isSpeaking && !isListening) {
-                            startPassiveWakeMonitor()
+                            scheduleNextCycle(delayMs = 250L)
                         }
                     }
                 }
                 return@launch
             }
 
+            val echoCanceler = runCatching {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                } else {
+                    null
+                }
+            }.getOrNull()
+            val noiseSuppressor = runCatching {
+                if (NoiseSuppressor.isAvailable()) {
+                    NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                } else {
+                    null
+                }
+            }.getOrNull()
+
             val samples = ShortArray(frameSize)
+            val audioManager = applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             var musicActiveNow = MusicPlaybackPreserver.isMusicPlaying(applicationContext)
-            var noiseFloor = if (musicActiveNow) 0.032f else 0.014f
+            var lastSysMusicActive = audioManager?.isMusicActive == true
+            var noiseFloor = if (musicActiveNow) 0.022f else 0.008f
             var speechStreak = 0
-            // Let AGC/hardware settle; longer warm-up when music is playing so music baseline settles
-            var warmUpFrames = if (musicActiveNow) 16 else 8
+            var missFrames = 0
+            var warmUpFrames = 4
             var frameCounter = 0
+            var requiredStreak = if (musicActiveNow) 8 else 5
+            var lastEmittedRms = 0f
+            var stoppedForMediaPlayback = false
+
+            // Lightweight rolling ~1.8s PCM ring buffer (57KB) for pre-roll speaker identification
+            val preRollCap = (sampleRate * 18) / 10
+            val preRollRing = ShortArray(preRollCap)
+            var preRollWritePos = 0
+            var preRollTotalWritten = 0
+            var readErrorCount = 0
 
             try {
+                activePassiveRecorder = recorder
+                isMicHeldByBackground = true
                 recorder.startRecording()
                 while (isActive &&
                     _isRunning.value &&
@@ -727,58 +901,88 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                 ) {
                     val read = recorder.read(samples, 0, frameSize)
                     if (read <= 0) {
-                        delay(20L)
+                        readErrorCount++
+                        if (readErrorCount > 15) break
+                        delay(25L)
                         continue
                     }
+                    readErrorCount = 0
 
+                    for (i in 0 until read) {
+                        preRollRing[preRollWritePos] = samples[i]
+                        preRollWritePos = (preRollWritePos + 1) % preRollCap
+                    }
+                    preRollTotalWritten = minOf(preRollTotalWritten + read, preRollCap)
+
+                    // Check system audio flag cheaply (~every 300ms), poll full MediaSession IPC every ~1s
                     if (frameCounter % 15 == 0) {
-                        musicActiveNow = MusicPlaybackPreserver.isMusicPlaying(applicationContext)
+                        val sysMusicNow = audioManager?.isMusicActive == true
+                        if (sysMusicNow != lastSysMusicActive || frameCounter % 50 == 0) {
+                            lastSysMusicActive = sysMusicNow
+                            musicActiveNow = sysMusicNow || MusicPlaybackPreserver.isMusicPlaying(applicationContext)
+                            requiredStreak = if (musicActiveNow) 8 else 5
+                            if (musicActiveNow && latestPrefs.preserveMusicPlaybackEnabled) {
+                                stoppedForMediaPlayback = true
+                                break
+                            }
+                        }
                     }
                     frameCounter++
 
+                    var frameSum = 0.0
+                    for (i in 0 until read) {
+                        frameSum += samples[i] / 32768.0
+                    }
+                    val frameMean = frameSum / read
+
                     var sumSq = 0.0
                     var zeroCrossings = 0
-                    var prev = samples[0].toInt()
+                    var prev = (samples[0] / 32768.0) - frameMean
                     for (i in 0 until read) {
-                        val s = samples[i].toInt()
-                        val norm = s / 32768.0
+                        val norm = (samples[i] / 32768.0) - frameMean
                         sumSq += norm * norm
-                        if ((s >= 0 && prev < 0) || (s < 0 && prev >= 0)) {
+                        if ((norm >= 0.0 && prev < 0.0) || (norm < 0.0 && prev >= 0.0)) {
                             zeroCrossings++
                         }
-                        prev = s
+                        prev = norm
                     }
                     val rms = sqrt(sumSq / read).toFloat()
                     val zcr = zeroCrossings.toFloat() / read.toFloat()
 
-                    val maxFloor = if (musicActiveNow) 0.22f else 0.08f
+                    val maxFloor = if (musicActiveNow) 0.14f else 0.06f
                     if (warmUpFrames > 0) {
                         warmUpFrames--
-                        noiseFloor = (noiseFloor * 0.7f + rms * 0.3f).coerceIn(0.006f, maxFloor)
+                        noiseFloor = (noiseFloor * 0.7f + rms * 0.3f).coerceIn(0.004f, maxFloor)
                         continue
                     }
 
-                    val speechThreshold = if (musicActiveNow && latestPrefs.preserveMusicPlaybackEnabled) {
-                        maxOf(noiseFloor * 3.8f, 0.068f)
+                    val speechThreshold = if (musicActiveNow) {
+                        maxOf(noiseFloor * 3.0f, 0.036f)
                     } else {
-                        maxOf(noiseFloor * 2.8f, 0.032f)
+                        maxOf(noiseFloor * 2.25f, 0.016f)
                     }
-                    val validZcr = if (musicActiveNow && latestPrefs.preserveMusicPlaybackEnabled) {
-                        zcr in 0.03f..0.38f
-                    } else {
-                        zcr in 0.015f..0.44f
-                    }
-                    val requiredStreak = if (musicActiveNow && latestPrefs.preserveMusicPlaybackEnabled) 7 else 4
+                    val validZcr = zcr in 0.01f..0.55f
                     val isSpeechLike = rms > speechThreshold && validZcr
 
                     if (isSpeechLike) {
+                        missFrames = 0
                         speechStreak++
-                        _backgroundRmsLevel.value = ((rms - noiseFloor) * 8f).coerceIn(0.10f, 1f)
+                        val nextRms = ((rms - noiseFloor) * 9f).coerceIn(0.10f, 1f)
+                        if (kotlin.math.abs(nextRms - lastEmittedRms) > 0.05f) {
+                            lastEmittedRms = nextRms
+                            _backgroundRmsLevel.value = nextRms
+                        }
                     } else {
-                        speechStreak = 0
-                        _backgroundRmsLevel.value = 0f
-                        val upwardWeight = if (musicActiveNow && rms > noiseFloor) 0.14f else 0.04f
-                        noiseFloor = (noiseFloor * (1f - upwardWeight) + rms * upwardWeight).coerceIn(0.005f, maxFloor)
+                        missFrames++
+                        if (missFrames > 2) {
+                            speechStreak = 0
+                            if (lastEmittedRms != 0f) {
+                                lastEmittedRms = 0f
+                                _backgroundRmsLevel.value = 0f
+                            }
+                        }
+                        val upwardWeight = if (rms > noiseFloor) 0.05f else 0.04f
+                        noiseFloor = (noiseFloor * (1f - upwardWeight) + rms * upwardWeight).coerceIn(0.004f, maxFloor)
                     }
 
                     if (speechStreak >= requiredStreak) {
@@ -788,6 +992,8 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             } catch (e: Exception) {
                 Log.w(TAG, "Passive wake monitor loop error", e)
             } finally {
+                runCatching { echoCanceler?.release() }
+                runCatching { noiseSuppressor?.release() }
                 try {
                     if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         recorder.stop()
@@ -798,24 +1004,51 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                     recorder.release()
                 } catch (_: Exception) {
                 }
+                activePassiveRecorder = null
+                isMicHeldByBackground = false
+            }
+
+            if (stoppedForMediaPlayback || shouldSuspendAutoMicForMedia()) {
+                withContext(Dispatchers.Main) {
+                    passiveMonitorJob = null
+                    _backgroundRmsLevel.value = 0f
+                    if (_isRunning.value && !isPausedForForeground && !isExecutingCommand && !isSpeaking && !isListening) {
+                        scheduleNextCycle(delayMs = 300L)
+                    }
+                }
+                return@launch
             }
 
             if (isActive &&
-                speechStreak >= 4 &&
+                speechStreak >= requiredStreak &&
                 _isRunning.value &&
                 !isPausedForForeground &&
                 !isExecutingCommand &&
                 !isSpeaking &&
                 !isListening
             ) {
+                if (preRollTotalWritten >= sampleRate / 2) {
+                    val ordered = ShortArray(preRollTotalWritten)
+                    val startIdx = if (preRollTotalWritten < preRollCap) 0 else preRollWritePos
+                    for (i in 0 until preRollTotalWritten) {
+                        ordered[i] = preRollRing[(startIdx + i) % preRollCap]
+                    }
+                    lastPassivePreRollPcm = ordered
+                    lastPassivePreRollAtMs = System.currentTimeMillis()
+                }
                 withContext(Dispatchers.Main) {
                     passiveMonitorJob = null
-                    startSpeechRecognizerOnce()
+                    if (_isRunning.value && !isPausedForForeground && !isExecutingCommand && !isSpeaking && !isListening) {
+                        startSpeechRecognizerOnce()
+                    }
                 }
             } else {
                 withContext(Dispatchers.Main) {
                     passiveMonitorJob = null
                     _backgroundRmsLevel.value = 0f
+                    if (_isRunning.value && !isPausedForForeground && !isExecutingCommand && !isSpeaking && !isListening) {
+                        scheduleNextCycle(delayMs = 450L)
+                    }
                 }
             }
         }
@@ -963,6 +1196,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             consecutiveErrors = if (error == SpeechRecognizer.ERROR_NO_MATCH ||
                 error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
             ) {
+                consecutiveEmptyWakeTriggers = (consecutiveEmptyWakeTriggers + 1).coerceAtMost(5)
                 0
             } else {
                 consecutiveErrors + 1
@@ -982,11 +1216,11 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
 
             val baseCooldownMs = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 1_100L
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 1_000L
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1_500L
-                else -> 1_800L
+                else -> 1_400L
             }
-            val cooldownMs = if (hadMusicBefore) maxOf(baseCooldownMs, 2_800L) else baseCooldownMs
+            val cooldownMs = if (hadMusicBefore) maxOf(baseCooldownMs, 1_600L) else baseCooldownMs
             scheduleNextCycle(delayMs = cooldownMs)
         }
 
@@ -1005,13 +1239,14 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             if (transcript.isNotEmpty()) {
                 handleRecognizedTranscript(transcript)
             } else {
+                consecutiveEmptyWakeTriggers = (consecutiveEmptyWakeTriggers + 1).coerceAtMost(5)
                 awaitingCommandUntilMs = 0L
                 _wakeStatus.value = BackgroundWakeStatus.LISTENING_WAKE
                 val hadMusicBefore = pendingMediaSnapshot?.wasPlaying == true
                 if (hadMusicBefore) {
-                    scheduleMusicRestore(delayMs = 260L)
+                    scheduleMusicRestore(delayMs = 240L)
                 }
-                scheduleNextCycle(delayMs = if (hadMusicBefore) 2_600L else 1_100L)
+                scheduleNextCycle(delayMs = if (hadMusicBefore) 1_600L else 1_000L)
             }
         }
 
@@ -1035,6 +1270,11 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
 
     private fun startSpeechRecognizerOnce() {
         if (!_isRunning.value || isPausedForForeground || isExecutingCommand || isSpeaking || isListening) {
+            return
+        }
+        val inFollowUp = System.currentTimeMillis() <= awaitingCommandUntilMs
+        if (!inFollowUp && shouldSuspendAutoMicForMedia()) {
+            scheduleNextCycle(delayMs = 800L)
             return
         }
         stopPassiveWakeMonitor()
@@ -1061,7 +1301,6 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             pendingMediaSnapshot = null
         }
 
-        val inFollowUp = System.currentTimeMillis() <= awaitingCommandUntilMs
         _wakeStatus.value = if (inFollowUp) {
             BackgroundWakeStatus.AWAITING_COMMAND
         } else {
@@ -1084,8 +1323,8 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-BR")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_100L)
             if (isOffline && !avoidOfflineExtra) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
@@ -1152,6 +1391,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
 
         when (val match = WakeWordParser.parse(transcript)) {
             is WakeWordMatch.WakeOnly -> {
+                consecutiveEmptyWakeTriggers = 0
                 awaitingCommandUntilMs = now + ACTIVE_WINDOW_MS
                 _wakeStatus.value = BackgroundWakeStatus.AWAITING_COMMAND
                 val name = latestUserName
@@ -1172,6 +1412,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
             }
 
             is WakeWordMatch.Command -> {
+                consecutiveEmptyWakeTriggers = 0
                 awaitingCommandUntilMs = 0L
                 playWakeConfirmationTone()
                 executeBackgroundCommand(match.commandText)
@@ -1179,15 +1420,17 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
 
             is WakeWordMatch.None -> {
                 if (inFollowUpWindow) {
+                    consecutiveEmptyWakeTriggers = 0
                     awaitingCommandUntilMs = 0L
                     executeBackgroundCommand(transcript)
                 } else {
+                    consecutiveEmptyWakeTriggers = (consecutiveEmptyWakeTriggers + 1).coerceAtMost(5)
                     _wakeStatus.value = BackgroundWakeStatus.LISTENING_WAKE
                     val hadMusicBefore = pendingMediaSnapshot?.wasPlaying == true
                     if (hadMusicBefore) {
                         scheduleMusicRestore(delayMs = 240L)
                     }
-                    scheduleNextCycle(delayMs = if (hadMusicBefore) 2_600L else 1_200L)
+                    scheduleNextCycle(delayMs = if (hadMusicBefore) 1_600L else 1_000L)
                 }
             }
         }
@@ -1202,21 +1445,47 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
         stopPassiveWakeMonitor()
 
         val now = System.currentTimeMillis()
-        val hasRecentVerifiedSpeaker = speakerVerifiedAlready || now <= lastVerifiedSpeakerUntilMs
-        val effectiveOwner = if (speakerVerifiedAlready) spokenByOwner else lastVerifiedSpeakerIsOwner
+        var hasRecentVerifiedSpeaker = speakerVerifiedAlready || now <= lastVerifiedSpeakerUntilMs
+        var effectiveOwner = if (speakerVerifiedAlready) spokenByOwner else lastVerifiedSpeakerIsOwner
+
+        if (latestPrefs.voiceSpeakerLockEnabled &&
+            latestEnrolledVoiceCandidates.isNotEmpty() &&
+            !hasRecentVerifiedSpeaker
+        ) {
+            val preRoll = lastPassivePreRollPcm
+            val preRollAgeMs = now - lastPassivePreRollAtMs
+            lastPassivePreRollPcm = null
+            if (preRoll != null && preRollAgeMs <= 7_500L) {
+                when (val preMatch = SpeakerRecognitionEngine.identifySpeaker(preRoll, latestEnrolledVoiceCandidates)) {
+                    is SpeakerMatchResult.Matched -> {
+                        if (!preMatch.candidate.isAllowed) {
+                            val ownerName = latestEnrolledVoiceCandidates.firstOrNull { it.isOwner }?.profileName ?: latestUserName
+                            speakOrResume("Olá, ${preMatch.candidate.profileName}. Reconheci sua voz, mas ${ownerName ?: "o proprietário"} ainda não permitiu seus comandos.")
+                            return
+                        }
+                        hasRecentVerifiedSpeaker = true
+                        effectiveOwner = preMatch.candidate.isOwner
+                        lastVerifiedSpeakerName = preMatch.candidate.profileName
+                        lastVerifiedSpeakerIsOwner = preMatch.candidate.isOwner
+                        lastVerifiedSpeakerUntilMs = now + 25_000L
+                    }
+                    else -> Unit
+                }
+            }
+        }
 
         if (latestPrefs.voiceSpeakerLockEnabled &&
             latestEnrolledVoiceCandidates.isNotEmpty() &&
             !hasRecentVerifiedSpeaker
         ) {
             pendingVoiceVerifyCommand = commandText
-            pendingVoiceVerifyUntilMs = now + 12_000L
+            pendingVoiceVerifyUntilMs = now + 14_000L
             awaitingCommandUntilMs = pendingVoiceVerifyUntilMs
             isExecutingCommand = false
             _wakeStatus.value = BackgroundWakeStatus.AWAITING_COMMAND
             _lastWakeStatusText.value = "Confirmando voz…"
             updateOngoingNotification("Confirmando voz para: $commandText")
-            speakOrResume("Confirmando sua voz, diga autorizar.")
+            speakOrResume("Confirmando sua voz, diga: sou eu, pode continuar.")
             return
         }
 
@@ -1374,6 +1643,22 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                             actionLabel = action.label
                             if (!commandResult.autoLaunchWhenOnlineOnly || canUseNetwork) {
                                 openUrlFromService(action.url)
+                            }
+                        }
+
+                        is ElizaAction.OpenInBrowser -> {
+                            actionUrl = action.url
+                            actionLabel = action.label
+                            val browserIntent = Intent(this@ElizaBackgroundService, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                putExtra(EXTRA_PENDING_PICKER, OPEN_BROWSER)
+                                putExtra(EXTRA_BROWSER_URL, action.url)
+                                putExtra(EXTRA_BROWSER_AUTO_READ, action.autoReadAfterLoad)
+                            }
+                            try {
+                                startActivity(browserIntent)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Unable to launch in-app browser from service", e)
                             }
                         }
 
@@ -1607,7 +1892,80 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                         }
 
                         is ElizaAction.NavigateGps -> {
-                            finalText = DeviceProductivityController.launchNavigation(applicationContext, action.destination)
+                            if (!canUseNetwork) {
+                                finalText = DeviceProductivityController.launchNavigation(applicationContext, action.destination)
+                            } else {
+                                when (
+                                    val outcome = DeviceNavigationEngine.calculateRoute(
+                                        context = applicationContext,
+                                        destinationQuery = action.destination,
+                                        travelMode = action.travelMode
+                                    )
+                                ) {
+                                    is NavigationOutcome.Success -> {
+                                        val route = outcome.route
+                                        activeBackgroundRoute = route
+                                        actionUrl = route.externalMapsUrl
+                                        actionLabel = "Abrir no Google Maps"
+                                        val firstTwo = route.steps.take(2).joinToString(" Depois, ") { it.instructionPt }
+                                        finalText = "Rota calculada para ${route.destinationName}: " +
+                                            "${route.totalDistanceText}, cerca de ${route.totalDurationText}. " +
+                                            if (firstTwo.isNotBlank()) "Primeiro passo: $firstTwo" else ""
+                                    }
+
+                                    is NavigationOutcome.Failure -> {
+                                        finalText = outcome.message
+                                        actionUrl = outcome.fallbackMapsUrl
+                                        actionLabel = "Abrir no Google Maps"
+                                    }
+                                }
+                            }
+                        }
+
+                        is ElizaAction.NextNavigationStep -> {
+                            val current = activeBackgroundRoute
+                            if (current == null || current.steps.isEmpty()) {
+                                finalText = "Não há nenhuma rota ativa no momento. Diga para onde deseja ir."
+                            } else {
+                                val nextIndex = (current.currentStepIndex + 1).coerceAtMost(current.steps.lastIndex)
+                                val updated = current.copy(currentStepIndex = nextIndex)
+                                activeBackgroundRoute = updated
+                                val step = updated.steps[nextIndex]
+                                finalText = if (nextIndex >= updated.steps.lastIndex && current.currentStepIndex == nextIndex) {
+                                    "Você chegou ao último passo: ${step.instructionPt}."
+                                } else {
+                                    "Passo ${nextIndex + 1} de ${updated.steps.size}: ${step.instructionPt} (${step.formattedDistance})."
+                                }
+                                actionUrl = updated.externalMapsUrl
+                                actionLabel = "Abrir no Google Maps"
+                            }
+                        }
+
+                        is ElizaAction.PreviousNavigationStep -> {
+                            val current = activeBackgroundRoute
+                            if (current == null || current.steps.isEmpty()) {
+                                finalText = "Não há nenhuma rota ativa no momento."
+                            } else {
+                                val prevIndex = (current.currentStepIndex - 1).coerceAtLeast(0)
+                                val updated = current.copy(currentStepIndex = prevIndex)
+                                activeBackgroundRoute = updated
+                                val step = updated.steps[prevIndex]
+                                finalText = "Passo ${prevIndex + 1} de ${updated.steps.size}: ${step.instructionPt} (${step.formattedDistance})."
+                                actionUrl = updated.externalMapsUrl
+                                actionLabel = "Abrir no Google Maps"
+                            }
+                        }
+
+                        is ElizaAction.RepeatNavigationStep -> {
+                            val current = activeBackgroundRoute
+                            if (current == null || current.steps.isEmpty()) {
+                                finalText = "Não há nenhuma rota ativa no momento."
+                            } else {
+                                val step = current.steps[current.currentStepIndex.coerceIn(0, current.steps.lastIndex)]
+                                finalText = "Passo ${current.currentStepIndex + 1} de ${current.steps.size}: ${step.instructionPt} (${step.formattedDistance})."
+                                actionUrl = current.externalMapsUrl
+                                actionLabel = "Abrir no Google Maps"
+                            }
                         }
 
                         is ElizaAction.PlayMusic -> {
@@ -1772,6 +2130,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                                 putExtra(EXTRA_PENDING_PICKER, OPEN_CAMERA_VISION)
                                 action.prompt?.let { putExtra(EXTRA_CAMERA_PROMPT, it) }
                                 putExtra(EXTRA_CAMERA_FRONT, action.useFrontCamera)
+                                putExtra(EXTRA_CAMERA_TECHNICAL_MODE, action.technicalSchematicMode)
                             }
                             try {
                                 startActivity(visionIntent)
@@ -1824,6 +2183,27 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
                                 finalText = "Você está falando como $lastVerifiedSpeakerName ($role)."
                             } else {
                                 finalText = "Para identificar sua voz no app, abra a aba Vozes ou diga quem está falando no aplicativo."
+                            }
+                        }
+
+                        is ElizaAction.OpenProjectStudio,
+                        is ElizaAction.LinkProjectFolder,
+                        is ElizaAction.ReviewProjectCode,
+                        is ElizaAction.SuggestProjectImprovements,
+                        is ElizaAction.ProvisionProjectArtifact -> {
+                            launchPickerActivity(OPEN_PROJECT_STUDIO)
+                        }
+
+                        is ElizaAction.OpenCapabilitiesCenter -> {
+                            val capIntent = Intent(this@ElizaBackgroundService, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                putExtra(EXTRA_PENDING_PICKER, OPEN_CAPABILITIES_CENTER)
+                                putExtra(EXTRA_CAPABILITIES_TAB, action.initialTab)
+                            }
+                            try {
+                                startActivity(capIntent)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Unable to launch capabilities dialog from service", e)
                             }
                         }
 
@@ -2046,14 +2426,18 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
     private fun speakOrResume(text: String) {
         stopPassiveWakeMonitor()
         cancelPendingMusicRestore()
+        mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
         val engine = tts
         if (engine != null && isTtsReady && text.isNotBlank()) {
             val clean = text.replace("**", "").replace("*", "").replace("`", "")
             isSpeaking = true
             _wakeStatus.value = BackgroundWakeStatus.SPEAKING
             ttsDuckFocus.request(applicationContext)
+            val watchdogTimeoutMs = maxOf(6_000L, clean.length * 110L).coerceAtMost(28_000L)
+            mainHandler.postDelayed(ttsSpeakingWatchdogRunnable, watchdogTimeoutMs)
             val res = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
             if (res == TextToSpeech.ERROR) {
+                mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
                 isSpeaking = false
                 ttsDuckFocus.abandon(applicationContext)
                 scheduleMusicRestore(delayMs = 200L)
@@ -2068,6 +2452,7 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
     private fun stopSelfCleanly() {
         _isRunning.value = false
         _wakeStatus.value = BackgroundWakeStatus.STOPPED
+        mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
         cancelPendingRestart()
         cancelWatchdog()
         stopPassiveWakeMonitor()
@@ -2188,13 +2573,19 @@ class ElizaBackgroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         _isRunning.value = false
         _isPausedForForeground.value = false
         _wakeStatus.value = BackgroundWakeStatus.STOPPED
+        mainHandler.removeCallbacks(ttsSpeakingWatchdogRunnable)
         cancelPendingRestart()
         cancelWatchdog()
         cancelPendingMusicRestore()
         pendingMediaSnapshot = null
+        lastPassivePreRollPcm = null
+        activeBackgroundRoute = null
         stopPassiveWakeMonitor()
         cancelVoiceVerifyJob()
         stopListeningAndReleaseRecognizer()

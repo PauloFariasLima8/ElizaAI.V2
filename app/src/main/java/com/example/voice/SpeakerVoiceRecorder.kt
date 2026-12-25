@@ -75,8 +75,9 @@ class SpeakerVoiceRecorder(private val context: Context) {
         var speechDetectedMs = 0L
         var lastSpeechMs = startMs
         var hasStartedSpeech = false
-        var noiseFloor = 0.015f
-        var warmUpFrames = 5
+        var noiseFloor = 0.006f
+        var warmUpFrames = 2
+        var peakRms = 0f
 
         try {
             recorder.startRecording()
@@ -87,35 +88,40 @@ class SpeakerVoiceRecorder(private val context: Context) {
                 val read = recorder.read(frame, 0, frameSize)
                 if (read <= 0) continue
 
+                var frameSum = 0.0
                 for (i in 0 until read) {
-                    collected.add(frame[i])
+                    val s = frame[i]
+                    collected.add(s)
+                    frameSum += s / 32768.0
                 }
-
+                val frameMean = frameSum / read
                 var sumSq = 0.0
                 for (i in 0 until read) {
-                    val v = frame[i] / 32768.0
+                    val v = (frame[i] / 32768.0) - frameMean
                     sumSq += v * v
                 }
                 val rms = sqrt(sumSq / read).toFloat()
+                if (rms > peakRms) peakRms = rms
 
                 if (warmUpFrames > 0) {
                     warmUpFrames--
-                    noiseFloor = (noiseFloor * 0.7f + rms * 0.3f).coerceIn(0.006f, 0.06f)
-                    onRmsLevel(0.05f)
+                    // Cap warm-up floor tightly so immediate speech never locks VAD out
+                    noiseFloor = (noiseFloor * 0.7f + rms * 0.3f).coerceIn(0.002f, 0.016f)
+                    onRmsLevel((rms * 10f).coerceIn(0.05f, 0.45f))
                     continue
                 }
 
-                val threshold = maxOf(noiseFloor * 2.5f, 0.026f)
+                val threshold = maxOf(noiseFloor * 1.75f, 0.007f)
                 val now = System.currentTimeMillis()
                 if (rms > threshold) {
                     hasStartedSpeech = true
                     speechDetectedMs += 30L
                     lastSpeechMs = now
-                    onRmsLevel(((rms - noiseFloor) * 9f).coerceIn(0.15f, 1f))
+                    onRmsLevel(((rms - noiseFloor) * 12f).coerceIn(0.16f, 1f))
                 } else {
-                    onRmsLevel(((rms - noiseFloor) * 4f).coerceIn(0f, 0.25f))
+                    onRmsLevel(((rms - noiseFloor) * 5f).coerceIn(0f, 0.28f))
                     if (!hasStartedSpeech) {
-                        noiseFloor = (noiseFloor * 0.94f + rms * 0.06f).coerceIn(0.005f, 0.05f)
+                        noiseFloor = (noiseFloor * 0.94f + rms * 0.06f).coerceIn(0.002f, 0.022f)
                     }
                 }
 
@@ -145,7 +151,7 @@ class SpeakerVoiceRecorder(private val context: Context) {
             }
         }
 
-        if (collected.size < frameSize * 6) return@withContext null
+        if (collected.size < frameSize * 5) return@withContext null
         val samples = ShortArray(collected.size) { collected[it] }
         val durationMs = (samples.size * 1000L) / sampleRate
         val wavBytes = SpeakerRecognitionEngine.encodeWavPcm16Mono(samples, sampleRate)
@@ -153,14 +159,15 @@ class SpeakerVoiceRecorder(private val context: Context) {
             samples = samples,
             wavBytes = wavBytes,
             durationMs = durationMs,
-            hadClearSpeech = hasStartedSpeech && speechDetectedMs >= 300L
+            hadClearSpeech = (hasStartedSpeech && speechDetectedMs >= 150L) || peakRms >= 0.009f
         )
     }
 
     private fun createRecorder(sampleRate: Int, bufferBytes: Int): AudioRecord? {
         val sources = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         for (source in sources) {
             try {

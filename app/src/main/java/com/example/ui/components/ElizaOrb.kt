@@ -64,52 +64,51 @@ private data class StarFilament(
 )
 
 private fun buildStarCloudGraph(): Pair<List<StarNode3D>, List<StarFilament>> {
-    val stars = ArrayList<StarNode3D>(68)
+    val stars = ArrayList<StarNode3D>(38)
     val goldenAngle = (PI * (3.0 - sqrt(5.0))).toFloat()
 
-    // 30 Constellation Anchor Stars arranged in a 3D swirling nebula cloud
-    for (i in 0 until 30) {
-        val t = (i + 0.5f) / 30f
+    // 18 Constellation Anchor Stars arranged in a 3D swirling nebula cloud
+    for (i in 0 until 18) {
+        val t = (i + 0.5f) / 18f
         val yBase = 1f - 2f * t
         val radiusAtY = sqrt((1f - yBase * yBase).coerceAtLeast(0f))
         val spiralTwist = goldenAngle * i + (i % 5) * 0.22f
         val shellRadius = when {
-            i < 7 -> 0.28f + (i % 3) * 0.08f   // Inner luminous star cluster
-            i < 19 -> 0.58f + (i % 4) * 0.07f  // Mid nebula arms
-            else -> 0.84f + (i % 3) * 0.06f    // Outer constellation halo
+            i < 5 -> 0.30f + (i % 3) * 0.08f
+            i < 12 -> 0.58f + (i % 4) * 0.07f
+            else -> 0.84f + (i % 3) * 0.06f
         }
         stars += StarNode3D(
             x = cos(spiralTwist) * radiusAtY * shellRadius,
             y = yBase * shellRadius * 0.94f,
             z = sin(spiralTwist) * radiusAtY * shellRadius,
             isAnchor = true,
-            magnitude = if (i < 7) 1.25f else 0.85f + (i % 3) * 0.18f,
+            magnitude = if (i < 5) 1.25f else 0.88f + (i % 3) * 0.16f,
             colorSlot = i % 3,
             phaseOffset = (i * 0.79f) % (2f * PI.toFloat())
         )
     }
 
-    // 38 Micro Stardust Stars filling the nebula cloud & drifting edges
-    for (k in 0 until 38) {
-        val idx = k + 30
-        val t = (k + 0.35f) / 38f
+    // 20 Micro Stardust Stars filling the nebula cloud
+    for (k in 0 until 20) {
+        val idx = k + 18
+        val t = (k + 0.35f) / 20f
         val yBase = 1f - 2f * t
         val radiusAtY = sqrt((1f - yBase * yBase).coerceAtLeast(0f))
         val theta = goldenAngle * idx * 1.37f + (k % 7) * 0.31f
-        val cloudRadius = 0.20f + ((k * 17) % 100) / 100f * 0.86f
+        val cloudRadius = 0.22f + ((k * 17) % 100) / 100f * 0.84f
         stars += StarNode3D(
             x = cos(theta) * radiusAtY * cloudRadius,
             y = yBase * cloudRadius,
             z = sin(theta) * radiusAtY * cloudRadius,
             isAnchor = false,
-            magnitude = 0.38f + ((k * 13) % 10) * 0.045f,
+            magnitude = 0.42f + ((k * 13) % 10) * 0.045f,
             colorSlot = (k + 1) % 3,
             phaseOffset = (idx * 1.13f) % (2f * PI.toFloat())
         )
     }
 
-    // Interconnect anchor stars into constellation filaments + voice-activated starburst bridges
-    val filaments = ArrayList<StarFilament>(84)
+    val filaments = ArrayList<StarFilament>(48)
     val seenPairs = HashSet<Long>()
 
     fun addFilament(a: Int, b: Int, voiceBridge: Boolean) {
@@ -130,7 +129,7 @@ private fun buildStarCloudGraph(): Pair<List<StarNode3D>, List<StarFilament>> {
         )
     }
 
-    val anchorCount = 30
+    val anchorCount = 18
     for (i in 0 until anchorCount) {
         val a = stars[i]
         val nearest = (0 until anchorCount)
@@ -142,21 +141,32 @@ private fun buildStarCloudGraph(): Pair<List<StarNode3D>, List<StarFilament>> {
                 val dz = a.z - b.z
                 dx * dx + dy * dy + dz * dz
             }
-        // Nearest 2–3 stars form persistent constellation threads
         nearest.take(2).forEach { j -> addFilament(i, j, voiceBridge = false) }
         if (i % 2 == 0 && nearest.size > 2) {
             addFilament(i, nearest[2], voiceBridge = false)
         }
-        // Longer-range starlight bridges ignite dynamically when someone speaks
-        if (nearest.size > 5) {
-            addFilament(i, nearest[4], voiceBridge = true)
+        if (nearest.size > 4) {
+            addFilament(i, nearest[3], voiceBridge = true)
             if (i % 2 == 0) {
-                addFilament(i, nearest[5], voiceBridge = true)
+                addFilament(i, nearest[4], voiceBridge = true)
             }
         }
     }
 
     return stars to filaments
+}
+
+private fun sortOrderByDepth(order: IntArray, projZ: FloatArray) {
+    for (i in 1 until order.size) {
+        val key = order[i]
+        val keyZ = projZ[key]
+        var j = i - 1
+        while (j >= 0 && projZ[order[j]] > keyZ) {
+            order[j + 1] = order[j]
+            j--
+        }
+        order[j + 1] = key
+    }
 }
 
 private fun DrawScope.drawStarFlare(
@@ -167,45 +177,32 @@ private fun DrawScope.drawStarFlare(
     alpha: Float,
     drawDiagonalRays: Boolean
 ) {
-    // Soft stellar corona glow
-    val haloRadius = coreRadius * 3.8f + flareLength * 0.35f
+    // Zero-allocation layered corona glow
+    val haloRadius = coreRadius * 3.4f + flareLength * 0.32f
     drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(
-                Color.White.copy(alpha = (alpha * 0.85f).coerceIn(0f, 0.95f)),
-                starColor.copy(alpha = (alpha * 0.55f).coerceIn(0f, 0.78f)),
-                starColor.copy(alpha = (alpha * 0.14f).coerceIn(0f, 0.25f)),
-                Color.Transparent
-            ),
-            center = center,
-            radius = haloRadius
-        ),
-        center = center,
-        radius = haloRadius
+        color = starColor.copy(alpha = (alpha * 0.16f).coerceIn(0f, 0.28f)),
+        radius = haloRadius,
+        center = center
+    )
+    drawCircle(
+        color = starColor.copy(alpha = (alpha * 0.36f).coerceIn(0f, 0.55f)),
+        radius = haloRadius * 0.52f,
+        center = center
     )
 
-    // 4-point celestial diffraction spikes
     if (flareLength > 1.2f) {
-        val rayAlpha = (alpha * 0.82f).coerceIn(0f, 0.92f)
-        val rayStroke = (coreRadius * 0.52f).coerceAtLeast(0.8f)
+        val rayAlpha = (alpha * 0.80f).coerceIn(0f, 0.90f)
+        val rayStroke = (coreRadius * 0.50f).coerceAtLeast(0.8f)
 
         drawLine(
-            brush = Brush.horizontalGradient(
-                colors = listOf(Color.Transparent, starColor.copy(alpha = rayAlpha), Color.White.copy(alpha = rayAlpha), starColor.copy(alpha = rayAlpha), Color.Transparent),
-                startX = center.x - flareLength,
-                endX = center.x + flareLength
-            ),
+            color = starColor.copy(alpha = rayAlpha),
             start = Offset(center.x - flareLength, center.y),
             end = Offset(center.x + flareLength, center.y),
             strokeWidth = rayStroke,
             cap = StrokeCap.Round
         )
         drawLine(
-            brush = Brush.verticalGradient(
-                colors = listOf(Color.Transparent, starColor.copy(alpha = rayAlpha), Color.White.copy(alpha = rayAlpha), starColor.copy(alpha = rayAlpha), Color.Transparent),
-                startY = center.y - flareLength,
-                endY = center.y + flareLength
-            ),
+            color = starColor.copy(alpha = rayAlpha),
             start = Offset(center.x, center.y - flareLength),
             end = Offset(center.x, center.y + flareLength),
             strokeWidth = rayStroke,
@@ -213,8 +210,8 @@ private fun DrawScope.drawStarFlare(
         )
 
         if (drawDiagonalRays) {
-            val diag = flareLength * 0.52f
-            val diagColor = Color.White.copy(alpha = (rayAlpha * 0.55f).coerceIn(0f, 0.65f))
+            val diag = flareLength * 0.50f
+            val diagColor = Color.White.copy(alpha = (rayAlpha * 0.52f).coerceIn(0f, 0.62f))
             drawLine(
                 color = diagColor,
                 start = Offset(center.x - diag, center.y - diag),
@@ -232,7 +229,6 @@ private fun DrawScope.drawStarFlare(
         }
     }
 
-    // Bright pinpoint star core
     drawCircle(
         color = Color.White.copy(alpha = alpha.coerceIn(0.15f, 1f)),
         radius = coreRadius,
@@ -293,7 +289,7 @@ fun ElizaOrb(
                     isThinking -> 7500
                     isListening -> 10500
                     isSpeaking -> 9000
-                    else -> 21000
+                    else -> 22000
                 },
                 easing = LinearEasing
             ),
@@ -311,7 +307,7 @@ fun ElizaOrb(
                     isThinking -> 1050
                     isSpeaking -> 1250
                     isListening -> 1400
-                    else -> 3400
+                    else -> 3600
                 },
                 easing = LinearEasing
             ),
@@ -324,18 +320,18 @@ fun ElizaOrb(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = LinearEasing),
+            animation = tween(durationMillis = 2800, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "twinkle_phase"
     )
 
     val nebulaBreath by infiniteTransition.animateFloat(
-        initialValue = 0.93f,
-        targetValue = 1.07f,
+        initialValue = 0.94f,
+        targetValue = 1.06f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (isActive) 1150 else 3000,
+                durationMillis = if (isActive) 1200 else 3200,
                 easing = FastOutSlowInEasing
             ),
             repeatMode = RepeatMode.Reverse
@@ -362,7 +358,7 @@ fun ElizaOrb(
     val projX = remember(stars.size) { FloatArray(stars.size) }
     val projY = remember(stars.size) { FloatArray(stars.size) }
     val projZ = remember(stars.size) { FloatArray(stars.size) }
-    val drawOrder = remember(stars.size) { Array(stars.size) { it } }
+    val drawOrder = remember(stars.size) { IntArray(stars.size) { it } }
     val filamentPath = remember { Path() }
     val haloWavePath = remember { Path() }
 
@@ -394,42 +390,34 @@ fun ElizaOrb(
                 else -> 0f
             }
 
-            // 1. Soft cosmic nebula cloud glow (no rigid border)
-            val nebulaRadius = minDim * 0.50f * nebulaBreath * (1f + vocalCadence * 0.08f)
+            // 1. Soft zero-allocation concentric nebula cloud glow
+            val nebulaRadius = minDim * 0.49f * nebulaBreath * (1f + vocalCadence * 0.08f)
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        coreAccent.copy(alpha = 0.22f + vocalCadence * 0.22f),
-                        secondary.copy(alpha = 0.14f + activityLevel * 0.11f),
-                        tertiary.copy(alpha = 0.06f + vocalCadence * 0.08f),
-                        Color.Transparent
-                    ),
-                    center = center,
-                    radius = nebulaRadius
-                ),
-                center = center,
-                radius = nebulaRadius
+                color = tertiary.copy(alpha = 0.045f + vocalCadence * 0.045f),
+                radius = nebulaRadius,
+                center = center
+            )
+            drawCircle(
+                color = secondary.copy(alpha = 0.075f + activityLevel * 0.065f),
+                radius = nebulaRadius * 0.72f,
+                center = center
+            )
+            drawCircle(
+                color = coreAccent.copy(alpha = 0.12f + vocalCadence * 0.14f),
+                radius = nebulaRadius * 0.45f,
+                center = center
             )
 
-            // Secondary offset nebula gas swirl for organic galaxy cloud depth
             val swirlOffset = Offset(
                 x = center.x + cos(orbitAngle) * cloudRadius * 0.16f,
                 y = center.y + sin(orbitAngle) * cloudRadius * 0.12f
             )
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        secondary.copy(alpha = 0.12f + vocalCadence * 0.14f),
-                        Color.Transparent
-                    ),
-                    center = swirlOffset,
-                    radius = cloudRadius * 0.95f
-                ),
-                center = swirlOffset,
-                radius = cloudRadius * 0.95f
+                color = secondary.copy(alpha = 0.065f + vocalCadence * 0.075f),
+                radius = cloudRadius * 0.72f,
+                center = swirlOffset
             )
 
-            // 2. Expanding stardust vocal shockwave rings when speaking/listening
             if (vocalCadence > 0.06f) {
                 for (ringIndex in 0 until 2) {
                     val progress = (impulseClock + ringIndex * 0.5f) % 1f
@@ -445,7 +433,7 @@ fun ElizaOrb(
                 }
             }
 
-            // 3. Project 3D star cloud onto 2D plane with gentle vocal expansion
+            // 3. Project 3D star cloud onto 2D plane
             val rotY = orbitAngle
             val rotX = 0.32f * sin(orbitAngle * 0.65f) + 0.18f
             val cosY = cos(rotY)
@@ -471,7 +459,6 @@ fun ElizaOrb(
                 projZ[i] = z2
             }
 
-            // 4. Draw glowing constellation filaments & shooting-star impulses between stars
             val voiceBridgeAlpha = ((vocalCadence * 1.2f) + (if (isThinking) 0.55f else 0f)).coerceIn(0f, 1f)
             val baseFilamentWidth = 0.85.dp.toPx()
 
@@ -521,7 +508,6 @@ fun ElizaOrb(
                     )
                 )
 
-                // Starlight impulse gliding along the constellation link
                 val shouldSpark = !edge.isVoiceBridge || voiceBridgeAlpha > 0.25f
                 if (shouldSpark && (isActive || (edge.from + edge.to) % 3 == 0)) {
                     val t = (impulseClock + edge.pulseOffset) % 1f
@@ -531,25 +517,23 @@ fun ElizaOrb(
 
                     val sparkAlpha = (0.40f + activityLevel * 0.32f + vocalCadence * 0.40f) * depthAlpha
                     val sparkSize = (1.3f + vocalCadence * 1.6f + avgDepth * 0.8f).dp.toPx()
+                    val sparkOffset = Offset(px, py)
 
                     drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = sparkAlpha.coerceIn(0f, 0.95f)),
-                                filamentColor.copy(alpha = (sparkAlpha * 0.72f).coerceIn(0f, 0.8f)),
-                                Color.Transparent
-                            ),
-                            center = Offset(px, py),
-                            radius = sparkSize * 2.6f
-                        ),
-                        center = Offset(px, py),
-                        radius = sparkSize * 2.6f
+                        color = filamentColor.copy(alpha = (sparkAlpha * 0.42f).coerceIn(0f, 0.55f)),
+                        radius = sparkSize * 2.2f,
+                        center = sparkOffset
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = sparkAlpha.coerceIn(0f, 0.95f)),
+                        radius = sparkSize * 0.9f,
+                        center = sparkOffset
                     )
                 }
             }
 
-            // 5. Draw stars back-to-front (stardust + 4-point constellation anchor stars)
-            drawOrder.sortWith { a, b -> projZ[a].compareTo(projZ[b]) }
+            // Zero-allocation primitive depth sort
+            sortOrderByDepth(drawOrder, projZ)
 
             for (idx in drawOrder) {
                 val s = stars[idx]
@@ -581,33 +565,24 @@ fun ElizaOrb(
                         drawDiagonalRays = depthNorm > 0.55f || vocalCadence > 0.30f
                     )
                 } else {
-                    // Micro stardust star in the cloud
                     val dustR = (0.85f + depthNorm * 0.85f + vocalCadence * 0.65f).dp.toPx() * s.magnitude
+                    val dustPos = Offset(sx, sy)
                     drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (starAlpha * 0.85f).coerceIn(0f, 0.9f)),
-                                starColor.copy(alpha = (starAlpha * 0.45f).coerceIn(0f, 0.65f)),
-                                Color.Transparent
-                            ),
-                            center = Offset(sx, sy),
-                            radius = dustR * 3.0f
-                        ),
-                        center = Offset(sx, sy),
-                        radius = dustR * 3.0f
+                        color = starColor.copy(alpha = (starAlpha * 0.28f).coerceIn(0f, 0.45f)),
+                        radius = dustR * 2.6f,
+                        center = dustPos
                     )
                     drawCircle(
                         color = Color.White.copy(alpha = starAlpha * 0.9f),
                         radius = dustR,
-                        center = Offset(sx, sy)
+                        center = dustPos
                     )
                 }
             }
 
-            // 6. Subtle ethereal harmonic stardust aura when someone speaks
             if (vocalCadence > 0.04f) {
                 val waveBase = cloudRadius * 1.04f
-                val segments = 48
+                val segments = 36
                 haloWavePath.reset()
                 for (step in 0..segments) {
                     val angle = (step.toFloat() / segments) * (2.0 * PI).toFloat()
@@ -624,15 +599,7 @@ fun ElizaOrb(
 
                 drawPath(
                     path = haloWavePath,
-                    brush = Brush.sweepGradient(
-                        colors = listOf(
-                            coreAccent.copy(alpha = vocalCadence * 0.58f),
-                            secondary.copy(alpha = vocalCadence * 0.48f),
-                            tertiary.copy(alpha = vocalCadence * 0.52f),
-                            coreAccent.copy(alpha = vocalCadence * 0.58f)
-                        ),
-                        center = center
-                    ),
+                    color = coreAccent.copy(alpha = (vocalCadence * 0.58f).coerceIn(0f, 0.85f)),
                     style = Stroke(width = (1.0f + vocalCadence * 1.4f).dp.toPx(), cap = StrokeCap.Round)
                 )
             }

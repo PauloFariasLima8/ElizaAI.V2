@@ -197,8 +197,8 @@ internal fun VoiceEnrollmentDialog(
                         )
 
                         OutlinedButton(
-                            onClick = onListenNameClick,
-                            enabled = !state.isRecordingAcoustic && !state.isListeningName,
+                            onClick = if (state.isListeningName) onCancelRecordingClick else onListenNameClick,
+                            enabled = !state.isRecordingAcoustic,
                             shape = CircleShape,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -211,7 +211,7 @@ internal fun VoiceEnrollmentDialog(
                                     strokeWidth = 2.dp
                                 )
                                 Spacer(modifier = Modifier.size(8.dp))
-                                Text("Ouvindo seu nome…")
+                                Text("Ouvindo seu nome… (toque para parar)")
                             } else {
                                 Icon(
                                     imageVector = Icons.Filled.Mic,
@@ -285,9 +285,10 @@ internal fun VoiceEnrollmentDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
+                        val isCapturingAudio = state.isRecordingAcoustic || state.isListeningName
                         // Animated RMS audio bar visualizer
                         val animatedRms by animateFloatAsState(
-                            targetValue = if (state.isRecordingAcoustic) state.rmsLevel else 0f,
+                            targetValue = if (isCapturingAudio) state.rmsLevel else 0f,
                             animationSpec = spring(),
                             label = "voice_enroll_rms"
                         )
@@ -303,7 +304,7 @@ internal fun VoiceEnrollmentDialog(
                         ) {
                             val multipliers = listOf(0.45f, 0.72f, 0.95f, 1.0f, 0.85f, 0.65f, 0.90f, 0.50f)
                             multipliers.forEach { mult ->
-                                val level = if (state.isRecordingAcoustic) {
+                                val level = if (isCapturingAudio) {
                                     (0.18f + animatedRms * mult).coerceIn(0.15f, 1f)
                                 } else if (hasGoodSample) {
                                     0.45f * mult
@@ -317,7 +318,7 @@ internal fun VoiceEnrollmentDialog(
                                         .clip(CircleShape)
                                         .background(
                                             when {
-                                                state.isRecordingAcoustic -> MaterialTheme.colorScheme.primary
+                                                isCapturingAudio -> MaterialTheme.colorScheme.primary
                                                 hasGoodSample -> MaterialTheme.colorScheme.tertiary
                                                 else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                                             }

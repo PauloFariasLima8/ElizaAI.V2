@@ -48,8 +48,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ai.AiOrchestrationModes
 import com.example.ai.AiProviderCatalog
+import com.example.ai.ExternalAiUrlValidator
 import com.example.data.local.AiProviderEntity
 import com.example.data.preferences.UserPreferences
+import com.example.ui.AiProviderStatusBanner
 import com.example.ui.components.LiquidGlassPill
 import com.example.ui.components.liquidGlassBorder
 import com.example.ui.theme.ElizaGlassFill
@@ -58,6 +60,7 @@ import com.example.ui.theme.ElizaGlassFill
 internal fun AiOrchestrationTab(
     preferences: UserPreferences,
     aiProviders: List<AiProviderEntity>,
+    statusBanner: AiProviderStatusBanner? = null,
     onSelectOrchestrationMode: (String) -> Unit,
     onAddAiProvider: (
         displayName: String,
@@ -104,6 +107,38 @@ internal fun AiOrchestrationTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (statusBanner != null) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = when {
+                    statusBanner.isError -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
+                    statusBanner.isLoading -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                    else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                },
+                border = liquidGlassBorder(
+                    accentColor = if (statusBanner.isError) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_provider_status_banner")
+            ) {
+                Text(
+                    text = statusBanner.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when {
+                        statusBanner.isError -> MaterialTheme.colorScheme.onErrorContainer
+                        statusBanner.isLoading -> MaterialTheme.colorScheme.onSecondaryContainer
+                        else -> MaterialTheme.colorScheme.onPrimaryContainer
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                )
+            }
+        }
+
         // Orchestration strategy selector & active team status
         Surface(
             shape = RoundedCornerShape(18.dp),
@@ -385,6 +420,7 @@ internal fun AiOrchestrationTab(
                 Button(
                     onClick = {
                         if (displayName.isNotBlank() && baseUrl.isNotBlank() && modelId.isNotBlank() && apiKey.isNotBlank()) {
+                            val urlOk = ExternalAiUrlValidator.validateHttpsEndpoint(baseUrl).isSuccess
                             onAddAiProvider(
                                 displayName,
                                 providerType,
@@ -394,7 +430,9 @@ internal fun AiOrchestrationTab(
                                 specialty,
                                 aiProviders.isEmpty()
                             )
-                            apiKey = ""
+                            if (urlOk) {
+                                apiKey = ""
+                            }
                         }
                     },
                     enabled = displayName.isNotBlank() && baseUrl.isNotBlank() && modelId.isNotBlank() && apiKey.isNotBlank(),

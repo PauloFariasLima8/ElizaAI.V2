@@ -23,7 +23,8 @@ private const val TAG = "VoiceAssistantManager"
 class VoiceAssistantManager(
     private val context: Context,
     private val onSpeechResult: (String) -> Unit,
-    private val onSpeechError: (String) -> Unit
+    private val onSpeechError: (String) -> Unit,
+    private val onListeningFinished: () -> Unit = {}
 ) : TextToSpeech.OnInitListener {
 
     private val appContext = context.applicationContext
@@ -38,6 +39,8 @@ class VoiceAssistantManager(
     private var preserveMusicPlayback = true
     private var pendingMediaSnapshot: ActiveMediaSnapshot? = null
     private var pendingRestoreRunnable: Runnable? = null
+    private var pendingOnlineFallbackRetry = false
+    private var pendingBusyRetry = false
 
     private val _isTtsReady = MutableStateFlow(false)
     val isTtsReady: StateFlow<Boolean> = _isTtsReady.asStateFlow()
@@ -149,7 +152,10 @@ class VoiceAssistantManager(
         scheduleMusicRestore(delayMs = 180L)
     }
 
-    fun startListening(preferOffline: Boolean = false) {
+    fun startListening(
+        preferOffline: Boolean = false,
+        allowOnlineFallback: Boolean = !preferOffline
+    ) {
         if (!isSpeechRecognitionAvailable) {
             onSpeechError("Reconhecimento de voz não disponível neste dispositivo.")
             return
@@ -166,8 +172,17 @@ class VoiceAssistantManager(
         ttsDuckFocus.abandon(appContext)
         destroyRecognizer()
         pendingMediaSnapshot = currentSnapshot
+        pendingOnlineFallbackRetry = preferOffline && allowOnlineFallback
+        pendingBusyRetry = true
 
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
+        val recognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(appContext)
+        } catch (e: Exception) {
+            Log.e(TAG, "createSpeechRecognizer failed", e)
+            onSpeechError("Serviço de reconhecimento de voz indisponível.")
+            onListeningFinished()
+            return
+        }
         speechRecognizer = recognizer
 
         recognizer.setRecognitionListener(object : RecognitionListener {
@@ -192,8 +207,38 @@ class VoiceAssistantManager(
             override fun onError(error: Int) {
                 _isListening.value = false
                 _rmsLevel.value = 0f
+                val salvagedPartial = _partialTranscript.value.trim()
                 _partialTranscript.value = ""
                 destroyRecognizer()
+
+                if (salvagedPartial.isNotEmpty() &&
+                    (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
+                ) {
+                    onSpeechResult(salvagedPartial)
+                    scheduleMusicRestore(delayMs = 420L)
+                    onListeningFinished()
+                    return
+                }
+
+                // Error 12/13 (offline language not available) or network: auto-retry online once if allowed
+                if ((error == 12 || error == 13 || error == SpeechRecognizer.ERROR_NETWORK ||
+                        error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) && pendingOnlineFallbackRetry
+                ) {
+                    pendingOnlineFallbackRetry = false
+                    mainHandler.postDelayed({
+                        startListening(preferOffline = false, allowOnlineFallback = false)
+                    }, 120L)
+                    return
+                }
+
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && pendingBusyRetry) {
+                    pendingBusyRetry = false
+                    mainHandler.postDelayed({
+                        startListening(preferOffline = false, allowOnlineFallback = false)
+                    }, 220L)
+                    return
+                }
+
                 val message = when (error) {
                     SpeechRecognizer.ERROR_AUDIO -> "Erro ao capturar áudio do microfone."
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
@@ -213,15 +258,17 @@ class VoiceAssistantManager(
                     onSpeechError(message)
                 }
                 scheduleMusicRestore(delayMs = 300L)
+                onListeningFinished()
             }
 
             override fun onResults(results: Bundle?) {
                 _isListening.value = false
                 _rmsLevel.value = 0f
+                val salvagedPartial = _partialTranscript.value.trim()
                 _partialTranscript.value = ""
                 destroyRecognizer()
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val transcript = matches?.firstOrNull()?.trim().orEmpty()
+                val transcript = matches?.firstOrNull()?.trim().orEmpty().ifBlank { salvagedPartial }
                 if (transcript.isNotEmpty()) {
                     onSpeechResult(transcript)
                     scheduleMusicRestore(delayMs = 420L)
@@ -229,6 +276,7 @@ class VoiceAssistantManager(
                     onSpeechError("Não entendi o que você disse. Tente novamente.")
                     scheduleMusicRestore(delayMs = 300L)
                 }
+                onListeningFinished()
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -245,6 +293,7 @@ class VoiceAssistantManager(
         })
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-BR")
@@ -256,7 +305,15 @@ class VoiceAssistantManager(
         }
 
         _isListening.value = true
-        recognizer.startListening(intent)
+        try {
+            recognizer.startListening(intent)
+        } catch (e: Exception) {
+            _isListening.value = false
+            destroyRecognizer()
+            Log.e(TAG, "SpeechRecognizer.startListening failed", e)
+            onSpeechError("Não foi possível iniciar o microfone de reconhecimento.")
+            onListeningFinished()
+        }
     }
 
     fun stopListening() {
@@ -264,6 +321,7 @@ class VoiceAssistantManager(
         _rmsLevel.value = 0f
         speechRecognizer?.stopListening()
         scheduleMusicRestore(delayMs = 950L)
+        onListeningFinished()
     }
 
     private fun scheduleMusicRestore(delayMs: Long) {

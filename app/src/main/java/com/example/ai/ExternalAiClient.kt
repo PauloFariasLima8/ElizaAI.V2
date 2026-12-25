@@ -237,17 +237,23 @@ object ExternalAiUrlValidator {
     fun resolveOpenAiChatCompletionsUrl(validUrl: String): String {
         val clean = validUrl.trim().trimEnd('/')
         val lower = clean.lowercase(Locale.ROOT)
-        return when {
-            lower.endsWith("/chat/completions") ||
-                lower.endsWith("/completions") ||
-                lower.endsWith("/responses") -> clean
-            lower.endsWith("/v1") || lower.endsWith("/zen/v1") || lower.endsWith("/api/v1") ->
-                "$clean/chat/completions"
-            else -> "$clean/chat/completions".takeIf {
-                // Only auto-append when path has no file/action suffix and ends cleanly like a base URL
-                val path = runCatching { URI(clean).path.orEmpty() }.getOrDefault("")
-                path.isEmpty() || path == "/" || path.endsWith("/openai")
-            } ?: clean
+        if (lower.endsWith("/chat/completions") ||
+            lower.endsWith("/completions") ||
+            lower.endsWith("/responses") ||
+            lower.endsWith("/messages") ||
+            lower.contains(":generatecontent")
+        ) {
+            return clean
+        }
+        val path = try {
+            URI(clean).path.orEmpty().trimEnd('/')
+        } catch (_: Exception) {
+            ""
+        }
+        return if (path.isEmpty()) {
+            "$clean/v1/chat/completions"
+        } else {
+            "$clean/chat/completions"
         }
     }
 
@@ -257,7 +263,7 @@ object ExternalAiUrlValidator {
         return when {
             lower.endsWith("/messages") -> clean
             lower.endsWith("/v1") -> "$clean/messages"
-            else -> clean
+            else -> "$clean/v1/messages"
         }
     }
 }
@@ -270,6 +276,7 @@ class ExternalAiClient {
         recentTurns: List<ChatTurn>,
         promptText: String,
         attachedFile: AttachedDeviceFile? = null,
+        allowStreaming: Boolean = true,
         onPartialText: (String) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
         val validUrl = ExternalAiUrlValidator.validateHttpsEndpoint(provider.baseUrl).getOrThrow()
@@ -290,6 +297,7 @@ class ExternalAiClient {
                 recentTurns = recentTurns,
                 promptText = promptText,
                 attachedFile = attachedFile,
+                allowStreaming = allowStreaming,
                 onPartialText = onPartialText
             )
 
@@ -303,7 +311,7 @@ class ExternalAiClient {
                 attachedFile = attachedFile
             )
 
-            else -> callOpenAiCompatible(
+            else -> callOpenAiCompatibleWithRetry(
                 endpointUrl = ExternalAiUrlValidator.resolveOpenAiChatCompletionsUrl(validUrl),
                 apiKey = apiKey,
                 modelId = provider.modelId.trim(),
@@ -311,6 +319,7 @@ class ExternalAiClient {
                 recentTurns = recentTurns,
                 promptText = promptText,
                 attachedFile = attachedFile,
+                allowStreaming = allowStreaming,
                 onPartialText = onPartialText
             )
         }
@@ -329,8 +338,81 @@ class ExternalAiClient {
             recentTurns = emptyList(),
             promptText = "Responda apenas: Conexão ativa com sucesso.",
             attachedFile = null,
+            allowStreaming = false,
             onPartialText = {}
         )
+    }
+
+    private suspend fun callOpenAiCompatibleWithRetry(
+        endpointUrl: String,
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        recentTurns: List<ChatTurn>,
+        promptText: String,
+        attachedFile: AttachedDeviceFile?,
+        allowStreaming: Boolean,
+        onPartialText: (String) -> Unit
+    ): String {
+        if (!allowStreaming) {
+            return callOpenAiCompatible(
+                endpointUrl = endpointUrl,
+                apiKey = apiKey,
+                modelId = modelId,
+                systemInstruction = systemInstruction,
+                recentTurns = recentTurns,
+                promptText = promptText,
+                attachedFile = attachedFile,
+                stream = false,
+                onPartialText = onPartialText
+            )
+        }
+        return try {
+            val streamed = callOpenAiCompatible(
+                endpointUrl = endpointUrl,
+                apiKey = apiKey,
+                modelId = modelId,
+                systemInstruction = systemInstruction,
+                recentTurns = recentTurns,
+                promptText = promptText,
+                attachedFile = attachedFile,
+                stream = true,
+                onPartialText = onPartialText
+            )
+            if (streamed.isNotBlank()) {
+                streamed
+            } else {
+                callOpenAiCompatible(
+                    endpointUrl = endpointUrl,
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    systemInstruction = systemInstruction,
+                    recentTurns = recentTurns,
+                    promptText = promptText,
+                    attachedFile = attachedFile,
+                    stream = false,
+                    onPartialText = onPartialText
+                )
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            val msg = e.message.orEmpty()
+            // Retry without streaming if provider dislikes stream=true (except explicit auth/quota errors)
+            val isAuthOrQuota = msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 429")
+            if (isAuthOrQuota) throw e
+            Log.w(TAG, "Streaming OpenAI call failed ($msg); retrying non-streaming", e)
+            callOpenAiCompatible(
+                endpointUrl = endpointUrl,
+                apiKey = apiKey,
+                modelId = modelId,
+                systemInstruction = systemInstruction,
+                recentTurns = recentTurns,
+                promptText = promptText,
+                attachedFile = attachedFile,
+                stream = false,
+                onPartialText = onPartialText
+            )
+        }
     }
 
     private suspend fun callOpenAiCompatible(
@@ -341,6 +423,7 @@ class ExternalAiClient {
         recentTurns: List<ChatTurn>,
         promptText: String,
         attachedFile: AttachedDeviceFile?,
+        stream: Boolean,
         onPartialText: (String) -> Unit
     ): String {
         val messagesArray = JSONArray().apply {
@@ -358,15 +441,17 @@ class ExternalAiClient {
             put(buildOpenAiUserMessage(promptText, attachedFile))
         }
 
-        val body = JSONObject()
-            .put("model", modelId)
-            .put("messages", messagesArray)
-            .put("stream", true)
-            .toString()
+        val body = JSONObject().apply {
+            put("model", modelId)
+            put("messages", messagesArray)
+            if (stream) {
+                put("stream", true)
+            }
+        }.toString()
 
         val extraHeaders = mutableMapOf(
             "Authorization" to "Bearer $apiKey",
-            "Accept" to "text/event-stream, application/json"
+            "Accept" to if (stream) "text/event-stream, application/json" else "application/json"
         )
         if (endpointUrl.contains("openrouter.ai", ignoreCase = true)) {
             extraHeaders["HTTP-Referer"] = "https://eliza-ai.app"
@@ -387,47 +472,41 @@ class ExternalAiClient {
             }
 
             val contentType = conn.contentType.orEmpty().lowercase(Locale.ROOT)
-            if (contentType.contains("text/event-stream")) {
+            val reader = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8))
+            val firstLine = reader.readLine()
+            val looksLikeSse = contentType.contains("text/event-stream") ||
+                firstLine?.trim()?.let { it.startsWith("data:") || it.startsWith("event:") || it.startsWith(":") } == true
+
+            if (looksLikeSse) {
                 val accumulated = StringBuilder()
-                BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
+                reader.use {
+                    var line: String? = firstLine
+                    while (line != null) {
                         currentCoroutineContext().ensureActive()
-                        val raw = line?.trim().orEmpty()
-                        if (!raw.startsWith("data:")) continue
-                        val data = raw.removePrefix("data:").trim()
-                        if (data == "[DONE]") break
-                        if (data.isEmpty()) continue
-                        try {
-                            val obj = JSONObject(data)
-                            val choices = obj.optJSONArray("choices") ?: continue
-                            if (choices.length() == 0) continue
-                            val first = choices.optJSONObject(0) ?: continue
-                            val delta = first.optJSONObject("delta")?.optString("content").orEmpty()
-                            if (delta.isNotEmpty()) {
-                                accumulated.append(delta)
-                                onPartialText(accumulated.toString())
-                            } else {
-                                val fullMsg = first.optJSONObject("message")?.optString("content").orEmpty()
-                                if (fullMsg.isNotEmpty() && accumulated.isEmpty()) {
-                                    accumulated.append(fullMsg)
-                                    onPartialText(fullMsg)
+                        val raw = line.trim()
+                        if (raw.startsWith("data:")) {
+                            val data = raw.removePrefix("data:").trim()
+                            if (data == "[DONE]") break
+                            if (data.isNotEmpty()) {
+                                val piece = extractOpenAiDeltaOrMessageText(data)
+                                if (piece.isNotEmpty()) {
+                                    accumulated.append(piece)
+                                    onPartialText(accumulated.toString())
                                 }
                             }
-                        } catch (_: Exception) {
-                            // Ignore malformed SSE keep-alive lines
                         }
+                        line = it.readLine()
                     }
                 }
                 return accumulated.toString()
             } else {
-                val rawJson = readStreamSafely(conn.inputStream)
-                val obj = JSONObject(rawJson)
-                val content = obj.optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content")
-                    .orEmpty()
+                val rawJson = reader.use {
+                    buildString {
+                        if (firstLine != null) append(firstLine).append('\n')
+                        append(it.readText())
+                    }
+                }
+                val content = extractOpenAiNonStreamText(rawJson)
                 if (content.isNotBlank()) {
                     onPartialText(content)
                 }
@@ -435,6 +514,79 @@ class ExternalAiClient {
             }
         } finally {
             conn.disconnect()
+        }
+    }
+
+    private fun extractOpenAiDeltaOrMessageText(jsonStr: String): String {
+        return try {
+            val obj = JSONObject(jsonStr)
+            val choices = obj.optJSONArray("choices") ?: return ""
+            if (choices.length() == 0) return ""
+            val first = choices.optJSONObject(0) ?: return ""
+            val delta = first.optJSONObject("delta")
+            if (delta != null) {
+                val content = extractFlexibleContentField(delta.opt("content"))
+                if (content.isNotEmpty()) return content
+            }
+            val msg = first.optJSONObject("message")
+            if (msg != null) {
+                val content = extractFlexibleContentField(msg.opt("content"))
+                if (content.isNotEmpty()) return content
+            }
+            first.optString("text").takeIf { it.isNotEmpty() }.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun extractOpenAiNonStreamText(rawJson: String): String {
+        val obj = JSONObject(rawJson)
+        val firstChoice = obj.optJSONArray("choices")?.optJSONObject(0)
+        if (firstChoice != null) {
+            val msg = firstChoice.optJSONObject("message")
+            if (msg != null) {
+                val txt = extractFlexibleContentField(msg.opt("content"))
+                if (txt.isNotBlank()) return txt
+                val reasoning = msg.optString("reasoning_content")
+                if (reasoning.isNotBlank()) return reasoning
+            }
+            val choiceText = firstChoice.optString("text")
+            if (choiceText.isNotBlank()) return choiceText
+        }
+        val outputText = obj.optString("output_text")
+        if (outputText.isNotBlank()) return outputText
+        val outputArr = obj.optJSONArray("output")
+        if (outputArr != null) {
+            val sb = StringBuilder()
+            for (i in 0 until outputArr.length()) {
+                val item = outputArr.optJSONObject(i) ?: continue
+                val contentArr = item.optJSONArray("content") ?: continue
+                for (j in 0 until contentArr.length()) {
+                    val part = contentArr.optJSONObject(j) ?: continue
+                    val t = part.optString("text")
+                    if (t.isNotBlank()) sb.append(t)
+                }
+            }
+            if (sb.isNotBlank()) return sb.toString()
+        }
+        return ""
+    }
+
+    private fun extractFlexibleContentField(raw: Any?): String {
+        return when (raw) {
+            is String -> raw
+            is JSONArray -> buildString {
+                for (i in 0 until raw.length()) {
+                    when (val el = raw.opt(i)) {
+                        is String -> append(el)
+                        is JSONObject -> {
+                            val t = el.optString("text")
+                            if (t.isNotEmpty()) append(t)
+                        }
+                    }
+                }
+            }
+            else -> ""
         }
     }
 
@@ -446,6 +598,7 @@ class ExternalAiClient {
         recentTurns: List<ChatTurn>,
         promptText: String,
         attachedFile: AttachedDeviceFile?,
+        allowStreaming: Boolean,
         onPartialText: (String) -> Unit
     ): String {
         val messagesArray = JSONArray().apply {
@@ -463,7 +616,9 @@ class ExternalAiClient {
                 put("system", systemInstruction)
             }
             put("messages", messagesArray)
-            put("stream", true)
+            if (allowStreaming) {
+                put("stream", true)
+            }
         }.toString()
 
         val conn = openPostConnection(
@@ -471,7 +626,7 @@ class ExternalAiClient {
             headers = mapOf(
                 "x-api-key" to apiKey,
                 "anthropic-version" to "2023-06-01",
-                "Accept" to "text/event-stream, application/json"
+                "Accept" to if (allowStreaming) "text/event-stream, application/json" else "application/json"
             ),
             bodyJson = body
         )
@@ -484,32 +639,45 @@ class ExternalAiClient {
             }
 
             val contentType = conn.contentType.orEmpty().lowercase(Locale.ROOT)
-            if (contentType.contains("text/event-stream")) {
+            val reader = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8))
+            val firstLine = reader.readLine()
+            val looksLikeSse = contentType.contains("text/event-stream") ||
+                firstLine?.trim()?.let { it.startsWith("data:") || it.startsWith("event:") } == true
+
+            if (looksLikeSse) {
                 val accumulated = StringBuilder()
-                BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
+                reader.use {
+                    var line: String? = firstLine
+                    while (line != null) {
                         currentCoroutineContext().ensureActive()
-                        val raw = line?.trim().orEmpty()
-                        if (!raw.startsWith("data:")) continue
-                        val data = raw.removePrefix("data:").trim()
-                        if (data.isEmpty()) continue
-                        try {
-                            val obj = JSONObject(data)
-                            if (obj.optString("type") == "content_block_delta") {
-                                val text = obj.optJSONObject("delta")?.optString("text").orEmpty()
-                                if (text.isNotEmpty()) {
-                                    accumulated.append(text)
-                                    onPartialText(accumulated.toString())
+                        val raw = line.trim()
+                        if (raw.startsWith("data:")) {
+                            val data = raw.removePrefix("data:").trim()
+                            if (data.isNotEmpty()) {
+                                try {
+                                    val obj = JSONObject(data)
+                                    if (obj.optString("type") == "content_block_delta") {
+                                        val text = obj.optJSONObject("delta")?.optString("text").orEmpty()
+                                        if (text.isNotEmpty()) {
+                                            accumulated.append(text)
+                                            onPartialText(accumulated.toString())
+                                        }
+                                    }
+                                } catch (_: Exception) {
                                 }
                             }
-                        } catch (_: Exception) {
                         }
+                        line = it.readLine()
                     }
                 }
                 return accumulated.toString()
             } else {
-                val rawJson = readStreamSafely(conn.inputStream)
+                val rawJson = reader.use {
+                    buildString {
+                        if (firstLine != null) append(firstLine).append('\n')
+                        append(it.readText())
+                    }
+                }
                 val obj = JSONObject(rawJson)
                 val contentArr = obj.optJSONArray("content")
                 val text = buildString {
@@ -542,10 +710,11 @@ class ExternalAiClient {
         attachedFile: AttachedDeviceFile?
     ): String {
         val cleanBase = baseUrl.trimEnd('/')
-        val fullEndpoint = if (cleanBase.contains(":generateContent")) {
-            cleanBase
-        } else {
-            "$cleanBase/$modelId:generateContent"
+        val cleanModel = modelId.trim().removePrefix("models/")
+        val fullEndpoint = when {
+            cleanBase.contains(":generateContent") -> cleanBase
+            cleanBase.endsWith("/models") -> "$cleanBase/$cleanModel:generateContent"
+            else -> "$cleanBase/models/$cleanModel:generateContent"
         }
 
         val contentsArray = JSONArray().apply {

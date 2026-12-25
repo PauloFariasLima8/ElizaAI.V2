@@ -19,6 +19,11 @@ class WakeWordParserTest {
         assertEquals(WakeWordMatch.WakeOnly, WakeWordParser.parse("Ei liza"))
         assertEquals(WakeWordMatch.WakeOnly, WakeWordParser.parse("Liza"))
         assertEquals(WakeWordMatch.Command("abrir WhatsApp"), WakeWordParser.parse("lisa abrir WhatsApp"))
+        assertEquals(WakeWordMatch.WakeOnly, WakeWordParser.parse("Elissa"))
+        assertEquals(WakeWordMatch.WakeOnly, WakeWordParser.parse("Elyza"))
+        assertEquals(WakeWordMatch.WakeOnly, WakeWordParser.parse("Iliza"))
+        assertEquals(WakeWordMatch.Command("que horas são"), WakeWordParser.parse("e liza que horas são"))
+        assertEquals(WakeWordMatch.WakeOnly, WakeWordParser.parse("e lisa"))
     }
 
     @Test

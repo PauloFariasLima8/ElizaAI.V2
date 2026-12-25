@@ -75,8 +75,13 @@ import com.example.ui.screens.AssistantScreen
 import com.example.ui.screens.CameraVisionDialog
 import com.example.ui.screens.ControlCenterDialog
 import com.example.ui.screens.DevicePermissionAudit
+import com.example.ui.screens.ElizaBrowserDialog
+import com.example.ui.screens.ElizaCapabilitiesDialog
+import com.example.ui.screens.HardwareVisionReportDialog
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.NavigationGuideDialog
 import com.example.ui.screens.OverlayAssistantScreen
+import com.example.ui.screens.ProjectStudioDialog
 import com.example.ui.screens.VoiceEnrollmentDialog
 import com.example.ui.theme.ElizaAITheme
 import kotlinx.coroutines.launch
@@ -134,9 +139,12 @@ private fun ElizaApp(
     var currentTab by rememberSaveable { mutableStateOf(ElizaTab.ASSISTANT) }
     var showControlCenterDialog by rememberSaveable { mutableStateOf(false) }
     var controlCenterInitialTab by rememberSaveable { mutableStateOf(0) }
+    var showCapabilitiesDialog by rememberSaveable { mutableStateOf(false) }
+    var capabilitiesInitialTab by rememberSaveable { mutableStateOf(0) }
     var pendingEnableBackground by rememberSaveable { mutableStateOf(false) }
     var pendingAutoListenAfterMic by rememberSaveable { mutableStateOf(false) }
     var pendingCameraVisionRequest by remember { mutableStateOf<CameraVisionRequest?>(null) }
+    var pendingVoiceEnrollmentAction by rememberSaveable { mutableStateOf<String?>(null) }
     var hasPromptedStartupPermissions by rememberSaveable { mutableStateOf(false) }
     var permissionRefreshTick by remember { mutableStateOf(0) }
     var hasMicPermission by remember {
@@ -163,8 +171,11 @@ private fun ElizaApp(
             val contactsGranted = results[Manifest.permission.READ_CONTACTS] == true
             viewModel.onContactsPermissionResult(contactsGranted)
         }
-        if (results.containsKey(Manifest.permission.ACCESS_COARSE_LOCATION)) {
-            val locationGranted = results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (results.containsKey(Manifest.permission.ACCESS_COARSE_LOCATION) ||
+            results.containsKey(Manifest.permission.ACCESS_FINE_LOCATION)
+        ) {
+            val locationGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
             viewModel.onLocationPermissionResult(locationGranted)
         }
         if (results.containsKey(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -178,7 +189,11 @@ private fun ElizaApp(
             val pendingCam = pendingCameraVisionRequest
             pendingCameraVisionRequest = null
             if (cameraGranted && pendingCam != null) {
-                viewModel.openCameraVision(pendingCam.prompt, pendingCam.useFrontCamera)
+                viewModel.openCameraVision(
+                    pendingCam.prompt,
+                    pendingCam.useFrontCamera,
+                    pendingCam.technicalSchematicMode
+                )
             } else if (!cameraGranted && pendingCam != null) {
                 scope.launch {
                     snackbarHostState.showSnackbar(
@@ -189,7 +204,13 @@ private fun ElizaApp(
         }
 
         if (micGranted) {
-            if (pendingEnableBackground) {
+            val enrollAction = pendingVoiceEnrollmentAction
+            pendingVoiceEnrollmentAction = null
+            if (enrollAction == "listen_name") {
+                viewModel.listenNameForVoiceEnrollment()
+            } else if (enrollAction == "record_sample") {
+                viewModel.recordAcousticSampleForEnrollment()
+            } else if (pendingEnableBackground) {
                 pendingEnableBackground = false
                 viewModel.enableBackgroundListening()
             } else if (pendingAutoListenAfterMic) {
@@ -200,7 +221,9 @@ private fun ElizaApp(
                 viewModel.ensureBackgroundServiceIfEnabled(true)
             }
         } else {
-            if (pendingEnableBackground || pendingAutoListenAfterMic) {
+            val hadEnrollPending = pendingVoiceEnrollmentAction != null
+            pendingVoiceEnrollmentAction = null
+            if (pendingEnableBackground || pendingAutoListenAfterMic || hadEnrollPending) {
                 pendingEnableBackground = false
                 pendingAutoListenAfterMic = false
                 scope.launch {
@@ -227,15 +250,15 @@ private fun ElizaApp(
         }
     }
 
-    val openCameraVisionWithPermission: (String?, Boolean) -> Unit = { prompt, useFront ->
+    val openCameraVisionWithPermission: (String?, Boolean, Boolean) -> Unit = { prompt, useFront, technicalMode ->
         if (ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.CAMERA
             ) == PackageManager.PERMISSION_GRANTED
         ) {
-            viewModel.openCameraVision(prompt, useFront)
+            viewModel.openCameraVision(prompt, useFront, technicalMode)
         } else {
-            pendingCameraVisionRequest = CameraVisionRequest(prompt, useFront)
+            pendingCameraVisionRequest = CameraVisionRequest(prompt, useFront, technicalMode)
             permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
         }
     }
@@ -264,6 +287,12 @@ private fun ElizaApp(
         treeUri?.let { viewModel.loadFolderContents(it) }
     }
 
+    val projectFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        treeUri?.let { viewModel.linkLocalProjectFolder(it) }
+    }
+
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
     val inputText by viewModel.inputText.collectAsStateWithLifecycle()
@@ -289,12 +318,38 @@ private fun ElizaApp(
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val healthLogs by viewModel.healthLogs.collectAsStateWithLifecycle()
     val aiProviders by viewModel.aiProviders.collectAsStateWithLifecycle()
+    val aiProviderStatusBanner by viewModel.aiProviderStatusBanner.collectAsStateWithLifecycle()
     val voiceProfiles by viewModel.voiceProfiles.collectAsStateWithLifecycle()
     val voiceEnrollmentState by viewModel.voiceEnrollmentState.collectAsStateWithLifecycle()
+    val showProjectStudio by viewModel.showProjectStudio.collectAsStateWithLifecycle()
+    val projectStudioState by viewModel.projectStudioState.collectAsStateWithLifecycle()
+    val projectWorkspaces by viewModel.projectWorkspaces.collectAsStateWithLifecycle()
     val pendingNotificationPrompt by viewModel.pendingNotificationPrompt.collectAsStateWithLifecycle()
     val cameraVisionRequest by viewModel.cameraVisionRequest.collectAsStateWithLifecycle()
+    val activeHardwareReport by viewModel.activeHardwareReport.collectAsStateWithLifecycle()
+    val browserRequest by viewModel.browserRequest.collectAsStateWithLifecycle()
+    val activeNavigationRoute by viewModel.activeNavigationRoute.collectAsStateWithLifecycle()
+    val showNavigationGuide by viewModel.showNavigationGuide.collectAsStateWithLifecycle()
     val hasNotificationListenerAccess = remember(permissionRefreshTick) {
         ElizaNotificationHub.isNotificationAccessEnabled(context)
+    }
+
+    val openSmartLink: (String) -> Unit = { rawUrl ->
+        val trimmed = rawUrl.trim()
+        val isExternalNonBrowser = trimmed.startsWith("content://") ||
+            trimmed.startsWith("google.navigation:") ||
+            trimmed.contains("maps.google.") ||
+            trimmed.contains("google.com/maps") ||
+            trimmed.contains("play.google.com/store")
+        if (!isExternalNonBrowser &&
+            (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true))
+        ) {
+            viewModel.openInBrowser(trimmed)
+        } else {
+            openExternalUrl(context, trimmed) { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -326,14 +381,22 @@ private fun ElizaApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, hasMicPermission) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val micNow = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                hasMicPermission = micNow
-                permissionRefreshTick++
-                viewModel.ensureBackgroundServiceIfEnabled(micNow)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    val micNow = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    hasMicPermission = micNow
+                    permissionRefreshTick++
+                    viewModel.ensureBackgroundServiceIfEnabled(micNow)
+                }
+
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.onAppBackgrounded()
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -417,7 +480,8 @@ private fun ElizaApp(
                 isExpandedMode = true
                 val prompt = incoming.getStringExtra(ElizaBackgroundService.EXTRA_CAMERA_PROMPT)
                 val useFront = incoming.getBooleanExtra(ElizaBackgroundService.EXTRA_CAMERA_FRONT, false)
-                openCameraVisionWithPermission(prompt, useFront)
+                val technicalMode = incoming.getBooleanExtra(ElizaBackgroundService.EXTRA_CAMERA_TECHNICAL_MODE, false)
+                openCameraVisionWithPermission(prompt, useFront, technicalMode)
             }
 
             ElizaBackgroundService.OPEN_VOICE_PROFILES -> {
@@ -434,6 +498,25 @@ private fun ElizaApp(
             ElizaBackgroundService.OPEN_VOICE_ENROLL_GUEST -> {
                 isExpandedMode = true
                 viewModel.openVoiceEnrollment(isOwner = false)
+            }
+
+            ElizaBackgroundService.OPEN_PROJECT_STUDIO -> {
+                isExpandedMode = true
+                viewModel.openProjectStudio()
+            }
+
+            ElizaBackgroundService.OPEN_CAPABILITIES_CENTER -> {
+                isExpandedMode = true
+                capabilitiesInitialTab = incoming.getIntExtra(ElizaBackgroundService.EXTRA_CAPABILITIES_TAB, 0)
+                showCapabilitiesDialog = true
+            }
+
+            ElizaBackgroundService.OPEN_BROWSER -> {
+                isExpandedMode = true
+                val url = incoming.getStringExtra(ElizaBackgroundService.EXTRA_BROWSER_URL)
+                    ?: "https://duckduckgo.com"
+                val autoRead = incoming.getBooleanExtra(ElizaBackgroundService.EXTRA_BROWSER_AUTO_READ, false)
+                viewModel.openInBrowser(url, autoReadAfterLoad = autoRead)
             }
         }
 
@@ -482,7 +565,12 @@ private fun ElizaApp(
                 }
 
                 is ElizaUiEvent.RequestLocationPermission -> {
-                    permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
+                    permissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
                 }
 
                 is ElizaUiEvent.OpenCreateFileEditor -> {
@@ -501,8 +589,27 @@ private fun ElizaApp(
                     showControlCenterDialog = true
                 }
 
+                is ElizaUiEvent.OpenProjectStudioModal -> {
+                    isExpandedMode = true
+                }
+
+                is ElizaUiEvent.OpenCapabilitiesModal -> {
+                    isExpandedMode = true
+                    capabilitiesInitialTab = event.initialTab
+                    showCapabilitiesDialog = true
+                }
+
+                is ElizaUiEvent.OpenProjectFolderPicker -> {
+                    isExpandedMode = true
+                    projectFolderPickerLauncher.launch(null)
+                }
+
                 is ElizaUiEvent.RequestCameraVision -> {
-                    openCameraVisionWithPermission(event.prompt, event.useFrontCamera)
+                    openCameraVisionWithPermission(
+                        event.prompt,
+                        event.useFrontCamera,
+                        event.technicalSchematicMode
+                    )
                 }
 
                 is ElizaUiEvent.OpenNotificationAccessSettings -> {
@@ -574,11 +681,7 @@ private fun ElizaApp(
                     },
                     onExpandFullApp = { isExpandedMode = true },
                     onOrbClick = onOrbOrMicClick,
-                    onOpenUrl = { url ->
-                        openExternalUrl(context, url) { msg ->
-                            scope.launch { snackbarHostState.showSnackbar(msg) }
-                        }
-                    },
+                    onOpenUrl = openSmartLink,
                     onRetryAi = viewModel::retryLastFailedQuery,
                     backgroundWakeStatus = backgroundWakeStatus,
                     backgroundStatusText = backgroundStatusText,
@@ -587,7 +690,7 @@ private fun ElizaApp(
                     onAnswerIncomingCall = viewModel::answerIncomingCall,
                     onDeclineIncomingCall = viewModel::declineIncomingCall,
                     onDismissPendingNotification = viewModel::dismissPendingNotification,
-                    onOpenCameraVision = { openCameraVisionWithPermission(null, false) }
+                    onOpenCameraVision = { openCameraVisionWithPermission(null, false, false) }
                 )
 
                 SnackbarHost(
@@ -711,7 +814,7 @@ private fun ElizaApp(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                                     )
                                 },
-                                onOpenCameraVision = { openCameraVisionWithPermission(null, false) },
+                                onOpenCameraVision = { openCameraVisionWithPermission(null, false, false) },
                                 onPickFolder = { folderPickerLauncher.launch(null) },
                                 onClearAttachment = viewModel::clearAttachedFile,
                                 onSelectFolderFile = { entry ->
@@ -752,6 +855,12 @@ private fun ElizaApp(
                                     controlCenterInitialTab = 6
                                     showControlCenterDialog = true
                                 },
+                                projectsCount = projectWorkspaces.size,
+                                onOpenProjectStudio = { viewModel.openProjectStudio() },
+                                onOpenCapabilities = {
+                                    capabilitiesInitialTab = 0
+                                    showCapabilitiesDialog = true
+                                },
                                 pendingSensitiveAuth = pendingSensitiveAuth,
                                 onTriggerBiometricAuth = {
                                     val fragActivity = context as? FragmentActivity
@@ -778,11 +887,8 @@ private fun ElizaApp(
                                 onDismissCreateFileDialog = viewModel::dismissCreateFileDialog,
                                 onSpeakMessage = viewModel::speakMessage,
                                 onStopSpeaking = viewModel::stopSpeaking,
-                                onOpenUrl = { url ->
-                                    openExternalUrl(context, url) { msg ->
-                                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                                    }
-                                },
+                                onOpenUrl = openSmartLink,
+                                onOpenHardwareReport = viewModel::openHardwareReportById,
                                 onRetryAi = viewModel::retryLastFailedQuery,
                                 onDismissError = viewModel::dismissError,
                                 hasNotificationListenerAccess = hasNotificationListenerAccess,
@@ -796,6 +902,11 @@ private fun ElizaApp(
                                 onAnswerIncomingCall = viewModel::answerIncomingCall,
                                 onDeclineIncomingCall = viewModel::declineIncomingCall,
                                 onDismissPendingNotification = viewModel::dismissPendingNotification,
+                                onOpenBrowser = { viewModel.openInBrowser("https://duckduckgo.com") },
+                                activeNavigationRoute = activeNavigationRoute,
+                                onOpenNavigationGuide = viewModel::openNavigationGuide,
+                                onNextNavigationStep = { viewModel.nextNavigationStep() },
+                                onSpeakNavigationStep = { viewModel.speakCurrentNavigationStep() },
                                 onCollapseOverlay = { isExpandedMode = false },
                                 modifier = Modifier.weight(1f)
                             )
@@ -805,11 +916,7 @@ private fun ElizaApp(
                                 filterQuery = historyFilter,
                                 onFilterChanged = viewModel::onHistoryFilterChanged,
                                 onSpeakResponse = viewModel::speakMessage,
-                                onOpenUrl = { url ->
-                                    openExternalUrl(context, url) { msg ->
-                                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                                    }
-                                },
+                                onOpenUrl = openSmartLink,
                                 onDeleteItem = viewModel::deleteHistoryItem,
                                 onClearAll = viewModel::clearAllHistory,
                                 modifier = Modifier.weight(1f)
@@ -838,8 +945,12 @@ private fun ElizaApp(
             ) == PackageManager.PERMISSION_GRANTED
             val locationGranted = ContextCompat.checkSelfPermission(
                 context,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
             val notificationListenerGranted = ElizaNotificationHub.isNotificationAccessEnabled(context)
             val callControlGranted = ElizaNotificationHub.hasCallControlPermission(context)
             val accessibilityEnabled = ElizaAccessibilityService.isEnabled(context)
@@ -913,7 +1024,12 @@ private fun ElizaApp(
                 permissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
             },
             onRequestLocationPermission = {
-                permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
+                permissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
             },
             onRequestCallPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -947,6 +1063,7 @@ private fun ElizaApp(
             tasks = tasks,
             healthLogs = healthLogs,
             aiProviders = aiProviders,
+            aiProviderStatusBanner = aiProviderStatusBanner,
             onAddTask = viewModel::addTask,
             onToggleTask = viewModel::toggleTaskCompleted,
             onDeleteTask = viewModel::deleteTask,
@@ -975,7 +1092,10 @@ private fun ElizaApp(
                 }
             },
             initialTab = controlCenterInitialTab,
-            onDismiss = { showControlCenterDialog = false }
+            onDismiss = {
+                viewModel.clearAiProviderBanner()
+                showControlCenterDialog = false
+            }
         )
     }
 
@@ -989,6 +1109,7 @@ private fun ElizaApp(
                 if (hasMicPermission) {
                     viewModel.listenNameForVoiceEnrollment()
                 } else {
+                    pendingVoiceEnrollmentAction = "listen_name"
                     permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                 }
             },
@@ -996,6 +1117,7 @@ private fun ElizaApp(
                 if (hasMicPermission) {
                     viewModel.recordAcousticSampleForEnrollment()
                 } else {
+                    pendingVoiceEnrollmentAction = "record_sample"
                     permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                 }
             },
@@ -1009,8 +1131,108 @@ private fun ElizaApp(
         CameraVisionDialog(
             initialPrompt = req.prompt,
             initialUseFrontCamera = req.useFrontCamera,
+            initialTechnicalMode = req.technicalSchematicMode,
+            onPickFromGallery = {
+                viewModel.dismissCameraVision()
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
             onImageCaptured = viewModel::analyzeCapturedCameraBitmap,
             onDismiss = viewModel::dismissCameraVision
+        )
+    }
+
+    activeHardwareReport?.let { report ->
+        HardwareVisionReportDialog(
+            report = report,
+            onSpeakText = viewModel::speakMessage,
+            onSaveMarkdown = viewModel::saveHardwareReportMarkdown,
+            onSendToChat = viewModel::sendHardwareReportToChat,
+            onProvisionStarterCode = viewModel::provisionFromHardwareReport,
+            onDismiss = viewModel::dismissHardwareReport
+        )
+    }
+
+    if (showProjectStudio) {
+        val canUseCloudAi = isOnline &&
+            !preferences.localPrivacyMode &&
+            preferences.internetAccessAllowed &&
+            preferences.aiAssistantEnabled
+        ProjectStudioDialog(
+            state = projectStudioState,
+            workspaces = projectWorkspaces,
+            isOnline = isOnline,
+            canUseCloudAi = canUseCloudAi,
+            onSelectTab = viewModel::setProjectStudioTab,
+            onSelectWorkspace = viewModel::selectProjectWorkspace,
+            onDeleteWorkspace = viewModel::deleteProjectWorkspace,
+            onLinkLocalFolder = { projectFolderPickerLauncher.launch(null) },
+            onImportGithubRepo = viewModel::importGithubProject,
+            onRescanWorkspace = viewModel::rescanActiveWorkspace,
+            onSelectFile = viewModel::selectProjectFile,
+            onRunReview = viewModel::runProjectReview,
+            onSendReviewToChat = viewModel::sendProjectReviewToChat,
+            onSpeakText = viewModel::speakMessage,
+            onPreviewTemplate = viewModel::previewTemplateProvision,
+            onPreviewAiProvision = viewModel::previewAiProvision,
+            onApplyPendingProvision = viewModel::applyPendingProvision,
+            onClearPendingProvision = viewModel::clearPendingProvision,
+            onSaveWebhook = viewModel::saveProjectWebhook,
+            onTriggerWebhook = viewModel::triggerProjectWebhook,
+            onOpenHardwareScanner = {
+                viewModel.dismissProjectStudio()
+                openCameraVisionWithPermission(
+                    "Analise esta placa/objeto em detalhes: identifique cada componente, como funciona, especificações, pinagem e gere o esquemático em blocos.",
+                    false,
+                    true
+                )
+            },
+            onDismiss = viewModel::dismissProjectStudio
+        )
+    }
+
+    browserRequest?.let { req ->
+        ElizaBrowserDialog(
+            initialUrl = req.url,
+            autoReadAfterLoad = req.autoReadAfterLoad,
+            onReadAndSummarizePage = viewModel::summarizeBrowserPage,
+            onOpenExternal = { url ->
+                openExternalUrl(context, url) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                }
+            },
+            onDismiss = viewModel::dismissBrowser
+        )
+    }
+
+    if (showNavigationGuide) {
+        activeNavigationRoute?.let { route ->
+            NavigationGuideDialog(
+                route = route,
+                onSelectStep = viewModel::selectNavigationStep,
+                onPreviousStep = { viewModel.previousNavigationStep() },
+                onNextStep = { viewModel.nextNavigationStep() },
+                onSpeakCurrentStep = { viewModel.speakCurrentNavigationStep() },
+                onRecalculateGps = viewModel::recalculateNavigationRoute,
+                onOpenExternalMaps = { mapsUrl ->
+                    openExternalUrl(context, mapsUrl) { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                    }
+                },
+                onDismiss = viewModel::dismissNavigationGuide
+            )
+        }
+    }
+
+    if (showCapabilitiesDialog) {
+        ElizaCapabilitiesDialog(
+            initialTab = capabilitiesInitialTab,
+            isOnline = isOnline,
+            onSpeakText = viewModel::speakMessage,
+            onRunCommand = { cmd -> viewModel.submitUserMessage(cmd) },
+            onOpenPortfolioUrl = { url -> viewModel.openInBrowser(url) },
+            onDismiss = { showCapabilitiesDialog = false }
         )
     }
 }

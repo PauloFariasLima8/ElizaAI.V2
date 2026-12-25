@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Fingerprint
@@ -56,9 +57,12 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkChatUnread
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
@@ -114,6 +118,7 @@ import com.example.files.AttachedDeviceFile
 import com.example.files.DeviceFolderEntry
 import com.example.files.FilePayload
 import com.example.service.CapturedNotificationItem
+import com.example.system.NavigationRoutePlan
 import com.example.ui.AiRequestState
 import com.example.ui.ChatMessageItem
 import com.example.ui.PendingSensitiveAuth
@@ -125,7 +130,13 @@ import com.example.ui.theme.ElizaGlassFill
 import com.example.ui.theme.ElizaGlassFillElevated
 
 private val QuickCommands = listOf(
+    "Quem te criou?",
+    "Quais suas funções?",
+    "Mostrar melhorias",
+    "Abrir navegador",
+    "Abrir meus projetos",
     "Identificar objeto",
+    "Me guie até a Avenida Paulista",
     "Clima hoje",
     "Alertas do tempo",
     "Ler notificações",
@@ -177,6 +188,9 @@ fun AssistantScreen(
     ownerVoiceName: String? = null,
     voiceSpeakerLockActive: Boolean = false,
     onOpenVoiceProfiles: () -> Unit = onOpenControlCenter,
+    projectsCount: Int = 0,
+    onOpenProjectStudio: () -> Unit = {},
+    onOpenCapabilities: () -> Unit = {},
     pendingSensitiveAuth: PendingSensitiveAuth? = null,
     onTriggerBiometricAuth: () -> Unit = {},
     onCancelSensitiveAuth: () -> Unit = {},
@@ -190,6 +204,7 @@ fun AssistantScreen(
     onSpeakMessage: (String) -> Unit,
     onStopSpeaking: () -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenHardwareReport: (String) -> Unit = {},
     onRetryAi: () -> Unit,
     onDismissError: () -> Unit,
     hasNotificationListenerAccess: Boolean = true,
@@ -199,6 +214,11 @@ fun AssistantScreen(
     onAnswerIncomingCall: () -> Unit = {},
     onDeclineIncomingCall: () -> Unit = {},
     onDismissPendingNotification: () -> Unit = {},
+    onOpenBrowser: () -> Unit = {},
+    activeNavigationRoute: NavigationRoutePlan? = null,
+    onOpenNavigationGuide: () -> Unit = {},
+    onNextNavigationStep: () -> Unit = {},
+    onSpeakNavigationStep: () -> Unit = {},
     onCollapseOverlay: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -545,6 +565,45 @@ fun AssistantScreen(
                             )
                         }
 
+                        item(key = "browser_chip") {
+                            LiquidGlassPill(
+                                label = stringResource(R.string.browser_chip_label),
+                                selected = false,
+                                icon = Icons.Filled.Language,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onClick = onOpenBrowser,
+                                modifier = Modifier.testTag("mini_browser_chip")
+                            )
+                        }
+
+                        if (activeNavigationRoute != null) {
+                            item(key = "nav_guide_chip") {
+                                LiquidGlassPill(
+                                    label = stringResource(R.string.nav_guide_chip_label),
+                                    selected = true,
+                                    icon = Icons.Filled.Navigation,
+                                    accentColor = MaterialTheme.colorScheme.tertiary,
+                                    onClick = onOpenNavigationGuide,
+                                    modifier = Modifier.testTag("nav_guide_chip")
+                                )
+                            }
+                        }
+
+                        item(key = "projects_chip") {
+                            LiquidGlassPill(
+                                label = if (projectsCount > 0) {
+                                    "${stringResource(R.string.projects_chip_label)} ($projectsCount)"
+                                } else {
+                                    stringResource(R.string.projects_chip_label)
+                                },
+                                selected = projectsCount > 0,
+                                icon = Icons.Filled.Code,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onClick = onOpenProjectStudio,
+                                modifier = Modifier.testTag("projects_chip")
+                            )
+                        }
+
                         item(key = "voice_profiles_chip") {
                             LiquidGlassPill(
                                 label = if (voiceSpeakerLockActive && !ownerVoiceName.isNullOrBlank()) {
@@ -559,6 +618,17 @@ fun AssistantScreen(
                                 accentColor = MaterialTheme.colorScheme.tertiary,
                                 onClick = onOpenVoiceProfiles,
                                 modifier = Modifier.testTag("voice_profiles_chip")
+                            )
+                        }
+
+                        item(key = "capabilities_chip") {
+                            LiquidGlassPill(
+                                label = stringResource(R.string.capabilities_chip_label),
+                                selected = false,
+                                icon = Icons.Filled.AutoAwesome,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                onClick = onOpenCapabilities,
+                                modifier = Modifier.testTag("capabilities_chip")
                             )
                         }
 
@@ -586,6 +656,79 @@ fun AssistantScreen(
                                 onClick = onOpenAssistantSettings,
                                 modifier = Modifier.testTag("system_assistant_button")
                             )
+                        }
+                    }
+                }
+
+                // Active step-by-step GPS guidance compact banner
+                AnimatedVisibility(
+                    visible = activeNavigationRoute != null,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    activeNavigationRoute?.let { route ->
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .testTag("active_nav_banner"),
+                            shape = MaterialTheme.shapes.medium,
+                            elevated = true,
+                            accentBorder = MaterialTheme.colorScheme.tertiary,
+                            tintColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Navigation,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable(onClick = onOpenNavigationGuide)
+                                ) {
+                                    Text(
+                                        text = "${route.destinationName} (${route.totalDurationText})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = route.currentStep?.instructionPt ?: "Toque para ver os passos",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onSpeakNavigationStep,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("nav_banner_speak_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                        contentDescription = stringResource(R.string.nav_speak_step),
+                                        tint = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onNextNavigationStep,
+                                    modifier = Modifier.testTag("nav_banner_next_button")
+                                ) {
+                                    Text("Próximo")
+                                }
+                            }
                         }
                     }
                 }
@@ -959,7 +1102,8 @@ fun AssistantScreen(
                             isSpeaking = isSpeaking,
                             onSpeakMessage = onSpeakMessage,
                             onStopSpeaking = onStopSpeaking,
-                            onOpenUrl = onOpenUrl
+                            onOpenUrl = onOpenUrl,
+                            onOpenHardwareReport = onOpenHardwareReport
                         )
                     }
 
@@ -1606,7 +1750,8 @@ private fun ChatBubble(
     isSpeaking: Boolean,
     onSpeakMessage: (String) -> Unit,
     onStopSpeaking: () -> Unit,
-    onOpenUrl: (String) -> Unit
+    onOpenUrl: (String) -> Unit,
+    onOpenHardwareReport: (String) -> Unit
 ) {
     val isUser = item.isUser
     val bubbleShape = RoundedCornerShape(
@@ -1734,6 +1879,32 @@ private fun ChatBubble(
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+
+                if (item.hardwareReportId != null && !item.isStreaming) {
+                    Button(
+                        onClick = { onOpenHardwareReport(item.hardwareReportId) },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("open_hardware_report_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Memory,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.hardware_report_open_btn),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                 }
 
                 if (item.actionUrl != null) {

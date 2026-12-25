@@ -82,21 +82,21 @@ private data class BgStarSeed(
     val isConstellationStar: Boolean
 )
 
-private fun buildBackgroundStarCloud(): List<BgStarSeed> = List(44) { index ->
-    // Golden-ratio quasi-random star cloud coverage across full viewport
+private fun buildBackgroundStarCloud(): List<BgStarSeed> = List(24) { index ->
+    // Golden-ratio quasi-random star cloud coverage across full viewport (low-overhead count)
     val u = ((index * 0.6180339887f) + 0.07f) % 1.0f
-    val v = ((index + 0.45f) / 44f)
-    val isAnchor = index < 20
+    val v = ((index + 0.45f) / 24f)
+    val isAnchor = index < 12
     BgStarSeed(
         baseX = 0.04f + u * 0.92f,
         baseY = 0.04f + v * 0.92f,
-        ampX = 0.018f + (index % 4) * 0.009f,
-        ampY = 0.016f + ((index + 2) % 4) * 0.008f,
+        ampX = 0.016f + (index % 4) * 0.008f,
+        ampY = 0.015f + ((index + 2) % 4) * 0.007f,
         freqX = 1f + (index % 3),
         freqY = 1f + ((index + 1) % 3),
         phase = index * 0.77f,
         colorSlot = index % 3,
-        radiusDp = if (isAnchor) 1.5f + (index % 3) * 0.45f else 0.75f + (index % 3) * 0.28f,
+        radiusDp = if (isAnchor) 1.5f + (index % 3) * 0.45f else 0.75f + (index % 3) * 0.25f,
         isConstellationStar = isAnchor
     )
 }
@@ -115,7 +115,7 @@ fun SpatialMeshBackground(
     val tertiary = MaterialTheme.colorScheme.tertiary
 
     val smoothEnergy by animateFloatAsState(
-        targetValue = (if (isNeuralActive) maxOf(voiceEnergy.coerceIn(0f, 1f), 0.28f) else 0f),
+        targetValue = if (isNeuralActive) maxOf(voiceEnergy.coerceIn(0f, 1f), 0.28f) else 0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMediumLow
@@ -125,19 +125,19 @@ fun SpatialMeshBackground(
 
     val transition = rememberInfiniteTransition(label = "spatial_mesh_bg")
     val drift by transition.animateFloat(
-        initialValue = -0.06f,
-        targetValue = 0.06f,
+        initialValue = -0.05f,
+        targetValue = 0.05f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 12000, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 14000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "mesh_drift"
     )
     val glowScale by transition.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.08f,
+        initialValue = 0.95f,
+        targetValue = 1.06f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9000, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 10000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "mesh_scale"
@@ -146,7 +146,7 @@ fun SpatialMeshBackground(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 24000, easing = LinearEasing),
+            animation = tween(durationMillis = 28000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "neural_cycle"
@@ -156,7 +156,7 @@ fun SpatialMeshBackground(
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (isNeuralActive) 1800 else 3800,
+                durationMillis = if (isNeuralActive) 1900 else 4400,
                 easing = LinearEasing
             ),
             repeatMode = RepeatMode.Restart
@@ -178,49 +178,18 @@ fun SpatialMeshBackground(
                 val midLeftCenter = Offset(size.width * (0.14f - drift), size.height * (0.44f + drift))
                 val bottomCenter = Offset(size.width * (0.70f + drift * 0.6f), size.height * (0.87f - drift * 0.4f))
 
-                // Top-right cool Apple spatial cyan-sapphire ambient bloom
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primary.copy(alpha = 0.14f + smoothEnergy * 0.12f),
-                            primary.copy(alpha = 0.04f + smoothEnergy * 0.04f),
-                            Color.Transparent
-                        ),
-                        center = topRightCenter,
-                        radius = size.maxDimension * 0.60f * glowScale
-                    ),
-                    center = topRightCenter,
-                    radius = size.maxDimension * 0.60f * glowScale
-                )
-                // Mid-left iridescent violet-indigo depth bloom
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            secondary.copy(alpha = 0.13f + smoothEnergy * 0.10f),
-                            secondary.copy(alpha = 0.04f),
-                            Color.Transparent
-                        ),
-                        center = midLeftCenter,
-                        radius = size.maxDimension * 0.56f * glowScale
-                    ),
-                    center = midLeftCenter,
-                    radius = size.maxDimension * 0.56f * glowScale
-                )
-                // Subtle lower aurora mint glow
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            tertiary.copy(alpha = 0.08f + smoothEnergy * 0.07f),
-                            Color.Transparent
-                        ),
-                        center = bottomCenter,
-                        radius = size.maxDimension * 0.46f * glowScale
-                    ),
-                    center = bottomCenter,
-                    radius = size.maxDimension * 0.46f * glowScale
-                )
+                // Zero-allocation layered soft blooms (avoids recreating Shader/List per frame)
+                val r1 = size.maxDimension * 0.56f * glowScale
+                drawCircle(color = primary.copy(alpha = 0.045f + smoothEnergy * 0.035f), radius = r1, center = topRightCenter)
+                drawCircle(color = primary.copy(alpha = 0.065f + smoothEnergy * 0.055f), radius = r1 * 0.54f, center = topRightCenter)
 
-                // Voice-reactive acoustic pulse originating from upper-center assistant stage
+                val r2 = size.maxDimension * 0.52f * glowScale
+                drawCircle(color = secondary.copy(alpha = 0.040f + smoothEnergy * 0.030f), radius = r2, center = midLeftCenter)
+                drawCircle(color = secondary.copy(alpha = 0.060f + smoothEnergy * 0.045f), radius = r2 * 0.52f, center = midLeftCenter)
+
+                val r3 = size.maxDimension * 0.44f * glowScale
+                drawCircle(color = tertiary.copy(alpha = 0.035f + smoothEnergy * 0.030f), radius = r3, center = bottomCenter)
+
                 if (smoothEnergy > 0.08f) {
                     val waveOrigin = Offset(size.width * 0.5f, size.height * 0.24f)
                     val pulseR = size.maxDimension * (0.14f + sparkProgress * 0.72f)
@@ -232,7 +201,6 @@ fun SpatialMeshBackground(
                     )
                 }
 
-                // Compute drifting positions of background stars
                 val excitationShift = smoothEnergy * 0.014f
                 for (i in starSeeds.indices) {
                     val s = starSeeds[i]
@@ -242,8 +210,7 @@ fun SpatialMeshBackground(
                     posY[i] = yRatio * size.height
                 }
 
-                // Dynamic constellation filaments between anchor stars (reach expands with voice!)
-                val maxLinkDist = size.minDimension * (0.33f + smoothEnergy * 0.12f)
+                val maxLinkDist = size.minDimension * (0.36f + smoothEnergy * 0.12f)
                 val maxLinkDistSq = maxLinkDist * maxLinkDist
                 val baseStroke = 0.85.dp.toPx()
 
@@ -288,7 +255,6 @@ fun SpatialMeshBackground(
                             )
                         )
 
-                        // Traveling shooting-star spark along active constellation bridges
                         if (proximity > 0.25f && ((i + j) % 2 == 0 || smoothEnergy > 0.18f)) {
                             val t = (sparkProgress + ((i * 11 + j * 19) % 100) / 100f) % 1f
                             val omt = 1f - t
@@ -296,25 +262,22 @@ fun SpatialMeshBackground(
                             val sy = omt * omt * y1 + 2f * omt * t * cy + t * t * y2
                             val sparkAlpha = proximity * (0.30f + smoothEnergy * 0.60f)
                             val sparkRadius = (1.3f + smoothEnergy * 1.4f).dp.toPx()
+                            val sparkPos = Offset(sx, sy)
 
                             drawCircle(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = sparkAlpha.coerceIn(0f, 0.90f)),
-                                        linkColor.copy(alpha = (sparkAlpha * 0.7f).coerceIn(0f, 0.68f)),
-                                        Color.Transparent
-                                    ),
-                                    center = Offset(sx, sy),
-                                    radius = sparkRadius * 2.6f
-                                ),
-                                center = Offset(sx, sy),
-                                radius = sparkRadius * 2.6f
+                                color = linkColor.copy(alpha = (sparkAlpha * 0.38f).coerceIn(0f, 0.45f)),
+                                radius = sparkRadius * 2.2f,
+                                center = sparkPos
+                            )
+                            drawCircle(
+                                color = Color.White.copy(alpha = sparkAlpha.coerceIn(0f, 0.90f)),
+                                radius = sparkRadius * 0.9f,
+                                center = sparkPos
                             )
                         }
                     }
                 }
 
-                // Draw twinkling stars & 4-point celestial flares
                 for (i in starSeeds.indices) {
                     val s = starSeeds[i]
                     val centerPt = Offset(posX[i], posY[i])
@@ -328,23 +291,15 @@ fun SpatialMeshBackground(
                     val r = (s.radiusDp + smoothEnergy * 0.95f).dp.toPx()
 
                     drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (starAlpha * 0.6f).coerceIn(0f, 0.8f)),
-                                starColor.copy(alpha = starAlpha * 0.48f),
-                                Color.Transparent
-                            ),
-                            center = centerPt,
-                            radius = r * 3.6f
-                        ),
-                        center = centerPt,
-                        radius = r * 3.6f
+                        color = starColor.copy(alpha = (starAlpha * 0.24f).coerceIn(0f, 0.35f)),
+                        radius = r * 2.8f,
+                        center = centerPt
                     )
 
                     if (s.isConstellationStar) {
-                        val rayLen = r * (2.6f + twinkle * 1.4f + smoothEnergy * 2.4f)
+                        val rayLen = r * (2.5f + twinkle * 1.3f + smoothEnergy * 2.2f)
                         val rayStroke = (r * 0.45f).coerceAtLeast(0.75f)
-                        val rayAlpha = (starAlpha * 0.72f).coerceIn(0f, 0.85f)
+                        val rayAlpha = (starAlpha * 0.70f).coerceIn(0f, 0.85f)
                         drawLine(
                             color = starColor.copy(alpha = rayAlpha),
                             start = Offset(centerPt.x - rayLen, centerPt.y),

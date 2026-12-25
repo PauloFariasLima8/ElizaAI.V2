@@ -21,10 +21,10 @@ data class VoiceprintQuality(
     val peakRms: Float
 ) {
     val isSufficientForEnrollment: Boolean
-        get() = voicedFrames >= 30 && peakRms >= 0.02f
+        get() = voicedFrames >= 16 && peakRms >= 0.0065f
 
     val isSufficientForVerification: Boolean
-        get() = voicedFrames >= 12 && peakRms >= 0.015f
+        get() = voicedFrames >= 8 && peakRms >= 0.005f
 }
 
 data class VoiceprintExtractionResult(
@@ -62,7 +62,7 @@ object SpeakerRecognitionEngine {
 
     const val SAMPLE_RATE = 16_000
     const val EMBEDDING_SIZE = 28
-    const val DEFAULT_MATCH_THRESHOLD = 0.76f
+    const val DEFAULT_MATCH_THRESHOLD = 0.65f
 
     private const val FRAME_SIZE = 400 // 25ms at 16kHz
     private const val HOP_SIZE = 160 // 10ms at 16kHz
@@ -90,10 +90,17 @@ object SpeakerRecognitionEngine {
     }
 
     fun extractVoiceprint(samples: ShortArray): VoiceprintExtractionResult? {
-        if (samples.size < FRAME_SIZE * 4) return null
+        if (samples.size < FRAME_SIZE * 3) return null
 
-        val normalized = FloatArray(samples.size) { i -> samples[i] / 32768.0f }
-        val totalFrames = ((normalized.size - FRAME_SIZE) / HOP_SIZE) + 1
+        // Remove DC offset so microphone bias does not distort pitch/ZCR/MFCC
+        var dcSum = 0.0
+        for (s in samples) {
+            dcSum += s / 32768.0
+        }
+        val dcMean = (dcSum / samples.size).toFloat()
+
+        val rawNormalized = FloatArray(samples.size) { i -> (samples[i] / 32768.0f) - dcMean }
+        val totalFrames = ((rawNormalized.size - FRAME_SIZE) / HOP_SIZE) + 1
         if (totalFrames <= 0) return null
 
         val frameRms = FloatArray(totalFrames)
@@ -102,7 +109,7 @@ object SpeakerRecognitionEngine {
             val start = f * HOP_SIZE
             var sumSq = 0.0
             for (i in 0 until FRAME_SIZE) {
-                val v = normalized[start + i]
+                val v = rawNormalized[start + i]
                 sumSq += v * v
             }
             val rms = sqrt(sumSq / FRAME_SIZE).toFloat()
@@ -110,8 +117,14 @@ object SpeakerRecognitionEngine {
             if (rms > peakRms) peakRms = rms
         }
 
-        if (peakRms < 0.012f) return null
-        val vadThreshold = maxOf(0.014f, peakRms * 0.14f)
+        if (peakRms < 0.0045f) return null
+        val vadThreshold = maxOf(0.0045f, peakRms * 0.13f)
+
+        // Gain-normalize amplitude using peak speech RMS so quiet mics vs close mics yield consistent features
+        val gainScale = (0.18f / peakRms).coerceIn(0.4f, 24.0f)
+        val normalized = FloatArray(rawNormalized.size) { i ->
+            (rawNormalized[i] * gainScale).coerceIn(-1.0f, 1.0f)
+        }
 
         val mfccMean = DoubleArray(12)
         val mfccSqSum = DoubleArray(12)
@@ -302,13 +315,13 @@ object SpeakerRecognitionEngine {
         val stdScore = ((stdCosine + 1f) / 2f).coerceIn(0f, 1f)
 
         val pitchDiff = a[24] - b[24]
-        val pitchScore = exp(-(pitchDiff * pitchDiff) / (2.0 * 0.18 * 0.18)).toFloat()
+        val pitchScore = exp(-(pitchDiff * pitchDiff) / (2.0 * 0.25 * 0.25)).toFloat()
 
         val centroidDiff = abs(a[26] - b[26])
         val zcrDiff = abs(a[27] - b[27])
-        val spectralScore = (1f - centroidDiff * 0.7f - zcrDiff * 0.6f).coerceIn(0f, 1f)
+        val spectralScore = (1f - centroidDiff * 0.55f - zcrDiff * 0.45f).coerceIn(0f, 1f)
 
-        return (mfccScore * 0.56f + stdScore * 0.18f + pitchScore * 0.16f + spectralScore * 0.10f)
+        return (mfccScore * 0.62f + stdScore * 0.10f + pitchScore * 0.18f + spectralScore * 0.10f)
             .coerceIn(0f, 1f)
     }
 
